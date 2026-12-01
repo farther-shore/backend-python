@@ -1,0 +1,278 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import threading
+from typing import Any
+
+import pytest
+
+from conftest import CALLER, Clock, Platform
+from farthershore_backend import Client, HTTPRequest, ReportError, Usage, UsageError, _wire
+from farthershore_backend.asgi import FartherShoreMiddleware, get_context
+from farthershore_backend.testing import service
+from farthershore_backend.wsgi import FartherShoreMiddleware as WSGIMiddleware
+from farthershore_backend.wsgi import get_context as wsgi_context
+from test_asgi import Exchange, run, scope
+from test_usage import CALL, stamped, verified
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        Usage("constructor", {"calls": 1}),
+        Usage("calls", {"__proto__": 1}),
+        Usage("calls", {"hasOwnProperty": 1}),
+    ],
+)
+def test_names_the_platform_cannot_store_are_refused(
+    platform: Platform, client: Client, clock: Clock, usage: Usage
+) -> None:
+    context, state = verified(platform, client, clock)
+    with pytest.raises(UsageError):
+        context.report(usage)
+    assert state.start() == {}
+
+
+def test_one_request_reports_at_most_fifty_meters(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    context, state = verified(platform, client, clock)
+    context.report(*(Usage(f"meter_{index}", {"n": 1}) for index in range(50)))
+    with pytest.raises(UsageError):
+        context.report(Usage("meter_50", {"n": 1}))
+    assert len(stamped(platform, state)["measurements"]) == 50
+
+
+def test_a_meter_named_twice_is_delivered_as_one_measurement(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    context, state = verified(platform, client, clock)
+    state.start()
+    context.report(Usage("tokens", {"output": 2}), Usage("tokens", {"output": 3, "input": 1}))
+    assert platform.bodies["/v1/metering/events"][-1]["measurements"] == [
+        {"meter": "tokens", "values": {"input": 1, "output": 5}}
+    ]
+
+
+def test_a_total_too_large_to_be_exact_is_refused(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    context, state = verified(platform, client, clock)
+    context.report(Usage("bytes", {"bytes": 2**53 - 1}))
+    with pytest.raises(UsageError):
+        context.report(Usage("bytes", {"bytes": 1}))
+    with pytest.raises(UsageError):
+        context.report(Usage("split", {"read": 2**53 - 1, "written": 1}))
+    assert stamped(platform, state)["rawDimsUnits"] == {"bytes": 2**53 - 1}
+
+
+def test_units_alone_cannot_follow_the_response(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    context, state = verified(platform, client, clock)
+    state.start()
+    with pytest.raises(ReportError):
+        context.report(Usage(units_consumed={"usd": "1"}))
+    assert platform.reports == []
+
+
+def test_discard_drops_usage_stamped_for_a_response_never_sent(
+    platform: Platform, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="farthershore_backend")
+    client = platform.client(_now=clock)
+    context, state = verified(platform, client, clock)
+    context.report(CALL)
+    meter = context.meter_stream()
+    meter.add(Usage("tokens", {"output": 4}))
+    state.start()
+    context.discard()
+    context.finish()
+    with pytest.raises(ReportError):
+        meter.end()
+    assert client.close() is True
+    assert platform.reports == []
+    dropped = [record for record in caplog.records if "is not recorded" in record.getMessage()]
+    assert len(dropped) == 1
+
+
+def test_asgi_usage_is_dropped_when_the_app_fails_before_responding(platform: Platform) -> None:
+    client = platform.client()
+    contexts: list[Any] = []
+
+    async def app(scope_: Any, receive: Any, send: Any) -> None:
+        context = get_context(scope_)
+        contexts.append(context)
+        context.report(CALL)
+        context.meter_stream().add(Usage("tokens", {"output": 3}))
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        run(FartherShoreMiddleware(app, client), scope(platform, caller=CALLER), Exchange())
+    assert platform.reports == []
+    later = contexts[0].report(Usage("calls", {"calls": 2}))
+    assert later.transport == "post_stream"
+    assert client.close() is True
+    assert [report.usage for report in platform.reports] == [{"calls": {"calls": 2}}]
+
+
+def test_asgi_usage_is_dropped_when_the_app_never_responds(platform: Platform) -> None:
+    client = platform.client()
+
+    async def app(scope_: Any, receive: Any, send: Any) -> None:
+        get_context(scope_).meter_stream().add(Usage("tokens", {"output": 3}))
+
+    run(FartherShoreMiddleware(app, client), scope(platform, caller=CALLER), Exchange())
+    assert client.close() is True
+    assert platform.reports == []
+
+
+def test_wsgi_usage_is_dropped_when_the_app_fails_before_responding(platform: Platform) -> None:
+    client = platform.client()
+
+    contexts: list[Any] = []
+
+    def app(environ: Any, start_response: Any) -> Any:
+        context = wsgi_context(environ)
+        contexts.append(context)
+        context.report(CALL)
+        context.meter_stream().add(Usage("tokens", {"output": 3}))
+        raise RuntimeError("boom")
+
+    headers = platform.sign("POST", "/v1/echo", caller=CALLER)
+    environ = {
+        "REQUEST_METHOD": "POST",
+        "PATH_INFO": "/v1/echo",
+        "QUERY_STRING": "",
+        **{"HTTP_" + name.upper().replace("-", "_"): value for name, value in headers.items()},
+    }
+    started: list[Any] = []
+    with pytest.raises(RuntimeError):
+        list(WSGIMiddleware(app, client)(environ, lambda *args: started.append(args)))
+    assert started == []
+    assert platform.reports == []
+    assert contexts[0].report(Usage("calls", {"calls": 2})).transport == "post_stream"
+    assert client.close() is True
+    assert [report.usage for report in platform.reports] == [{"calls": {"calls": 2}}]
+
+
+def test_a_cancelled_report_is_still_delivered(platform: Platform, clock: Clock) -> None:
+    release = threading.Event()
+    real = platform.transport
+
+    def slow(request: Any) -> Any:
+        if request.url.endswith("/v1/metering/events"):
+            release.wait(5)
+        return real(request)
+
+    client = platform.client(_now=clock, transport=slow)
+    context, state = verified(platform, client, clock)
+    state.start()
+
+    async def main() -> None:
+        task = asyncio.ensure_future(context.report_async(Usage("tokens", {"output": 2})))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+
+    asyncio.run(main())
+    assert client.close() is True
+    assert [report.usage for report in platform.reports] == [{"tokens": {"output": 2}}]
+
+
+def test_usage_reported_after_close_is_still_delivered(platform: Platform, clock: Clock) -> None:
+    client = platform.client(_now=clock)
+    context, state = verified(platform, client, clock)
+    meter = context.meter_stream()
+    meter.add(Usage("tokens", {"output": 2}))
+    state.start()
+    assert client.close() is True
+
+    async def main() -> None:
+        assert (await meter.end_async()).transport == "post_stream"
+
+    asyncio.run(main())
+    assert [report.usage for report in platform.reports] == [{"tokens": {"output": 2}}]
+
+
+def test_a_meter_ended_from_two_places_reports_once(platform: Platform, clock: Clock) -> None:
+    client = platform.client(_now=clock)
+    context, state = verified(platform, client, clock)
+    meter = context.meter_stream()
+    meter.add(Usage("tokens", {"output": 2}))
+    state.start()
+
+    async def main() -> None:
+        results = await asyncio.gather(
+            meter.end_async(), asyncio.to_thread(meter.end), meter.end_async()
+        )
+        assert {result.transport for result in results} == {"post_stream"}
+
+    asyncio.run(main())
+    assert len(platform.reports) == 1
+
+
+def test_the_test_kit_reads_usage_the_way_the_platform_does(platform: Platform) -> None:
+    payload = json.dumps(
+        {
+            "requestId": "req_1",
+            "subscriptionId": "sub_1",
+            "measurements": [
+                {"meter": "tokens", "values": {"output": 2}},
+                {"meter": "tokens", "values": {"output": 3, "input": 1}},
+            ],
+        }
+    ).encode()
+
+    def post(body: bytes, signed: bytes | None = None) -> int:
+        return platform.transport(
+            HTTPRequest(
+                "POST",
+                platform.url + "/v1/metering/events",
+                headers={
+                    "Authorization": f"Bearer {platform.secret_key}",
+                    _wire.HEADER_METERING_SIGNATURE: _wire.hmac_base64url(
+                        body if signed is None else signed, platform.secret_key
+                    ),
+                },
+                body=body,
+            )
+        ).status
+
+    assert post(payload) == 202
+    assert platform.reports[-1].usage == {"tokens": {"output": 5, "input": 1}}
+    empty = json.dumps({"requestId": "req_2", "subscriptionId": "sub_1", "measurements": []})
+    assert post(empty.encode()) == 422
+    assert post(payload, signed=b"other") == 422
+    assert len(platform.reports) == 1
+
+
+def test_the_test_kit_service_caller_names_its_service_account(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    request = platform.request(caller=service("org_1", "sa_1", "key_1"), clock=clock)
+    context = client.verify_request(request)
+    assert context.principal is not None
+    assert context.principal.subject.service_account_id == "sa_1"
+    assert context.signed_context is not None
+    assert context.signed_context.service_account_id == "sa_1"
+    assert client._bootstrap.get().metering.per_event_max == 1_000_000_000
+
+
+def test_a_stream_meter_refuses_usage_over_the_limits_when_it_is_added(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    context, state = verified(platform, client, clock)
+    meter = context.meter_stream()
+    for index in range(50):
+        meter.add(Usage(f"meter_{index}", {"n": 1}))
+    with pytest.raises(UsageError):
+        meter.add(Usage("meter_50", {"n": 1}))
+    with pytest.raises(UsageError):
+        meter.add(Usage("meter_0", {"n": 2**53 - 2, "other": 1}))
+    meter.end()
+    assert len(stamped(platform, state)["measurements"]) == 50

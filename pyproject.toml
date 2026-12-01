@@ -1,0 +1,131 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "farthershore-backend"
+dynamic = ["version"]
+description = "The Farther Shore backend SDK: verify gateway-signed requests and report usage from your own API."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Farther Shore" }]
+keywords = ["farthershore", "api", "billing", "metering", "usage", "asgi", "wsgi"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Framework :: AsyncIO",
+  "Framework :: Django",
+  "Framework :: FastAPI",
+  "Framework :: Flask",
+  "Topic :: Internet :: WWW/HTTP",
+  "Typing :: Typed",
+]
+dependencies = ["cryptography>=42"]
+
+[project.optional-dependencies]
+fastapi = ["fastapi>=0.115"]
+starlette = ["starlette>=0.40"]
+flask = ["flask>=3.0"]
+django = ["django>=4.2"]
+
+[project.urls]
+Homepage = "https://farthershore.com"
+Documentation = "https://docs.farthershore.com"
+Repository = "https://github.com/farther-shore/backend-python"
+Issues = "https://github.com/farther-shore/backend-python/issues"
+Changelog = "https://github.com/farther-shore/backend-python/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+  "build>=1.2",
+  "django>=4.2",
+  "fastapi>=0.115",
+  "flask>=3.0",
+  "httpx2>=2",
+  "mypy==2.4.1",
+  "pyright==1.1.414",
+  "pytest>=8",
+  "ruff==0.17.6",
+  "hypercorn>=0.17",
+  "gunicorn>=23",
+  "uvicorn>=0.32",
+  "waitress>=3",
+]
+
+[tool.hatch.version]
+path = "src/farthershore_backend/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/farthershore_backend"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+xfail_strict = true
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+  "E", "F", "W", "I", "B", "UP", "C4", "SIM", "RUF", "PIE", "ASYNC", "S",
+  "D",       # every public name is documented
+  "C90",     # no function is too tangled to read
+  "PLR0911", "PLR0912", "PLR0915",
+  "T20",     # the library never prints
+  "S110", "S112", "E722", # the library never swallows an error
+  "ARG", "RET", "N",
+]
+ignore = [
+  "S101", # assert is used to narrow types
+  "UP007", # Optional and Union spell out a few aliases evaluated at runtime
+  "UP045",
+  "S105", # header and variable names that contain "secret" or "token" are not secrets
+  "D105", # special methods are documented by the protocol they implement
+  "D107", # arguments are documented on the class
+  "N818", # FartherShoreError is the name every SDK uses
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.pylint]
+max-returns = 8
+max-branches = 15
+max-statements = 60
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "T20", "ASYNC", "D", "ARG", "N", "RET", "C90", "PLR"]
+
+[tool.mypy]
+strict = true
+python_version = "3.10"
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = ["django.*", "asgiref.*"]
+ignore_missing_imports = true
+
+[tool.pyright]
+include = ["src"]
+pythonVersion = "3.10"
+typeCheckingMode = "standard"

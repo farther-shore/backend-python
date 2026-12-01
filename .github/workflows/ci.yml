@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  # Weekly, so a newly disclosed vulnerability or a new Python or framework
+  # release is noticed between releases.
+  schedule:
+    - cron: "23 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Python the package supports, and the newest.
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: python -m pip install --upgrade pip && python -m pip install -e . --group dev
+      - name: Test
+        run: python -m pytest -q
+
+  lint:
+    name: Format, lint and types
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: python -m pip install --upgrade pip && python -m pip install -e . --group dev
+      - name: Format
+        run: ruff format --check .
+      - name: Lint
+        run: ruff check .
+      - name: Types
+        run: mypy && pyright
+      - name: Structure
+        run: python -m pytest -q tests/test_structure.py
+
+  audit:
+    name: Known vulnerabilities in dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      # Only what a user gets: the package and the dependencies it requires.
+      - name: Resolve what installing the package pulls in
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/user
+          /tmp/user/bin/python -m pip install --quiet .
+          /tmp/user/bin/python -m pip freeze --exclude farthershore-backend > /tmp/requirements.txt
+          cat /tmp/requirements.txt
+      - name: Audit
+        run: |
+          python -m pip install --quiet pip-audit==2.10.1
+          pip-audit --strict --requirement /tmp/requirements.txt
+
+  package:
+    name: Build and install the distributions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Build
+        run: |
+          python -m pip install --upgrade pip build==1.6.1 twine==7.0.0
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Install the wheel alone and import it
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/wheel
+          /tmp/wheel/bin/python -m pip install dist/*.whl
+          cd /tmp && /tmp/wheel/bin/python -c "import farthershore_backend as sdk, farthershore_backend.testing; print(sdk.__version__)"
+      - name: Install the source distribution alone
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/sdist
+          /tmp/sdist/bin/python -m pip install dist/*.tar.gz
+          cd /tmp && /tmp/sdist/bin/python -c "import farthershore_backend as sdk; print(sdk.__version__)"
