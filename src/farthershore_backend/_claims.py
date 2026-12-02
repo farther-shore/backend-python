@@ -6,29 +6,11 @@ from types import MappingProxyType
 from typing import Any
 
 from . import _wire
-from ._values import Value
-
-
-class SubjectKind(Value):
-    """Which kind of caller made a request."""
-
-    MEMBER = "member"
-    """A person in the customer's organization."""
-    SERVICE = "service"
-    """An organization-owned service account."""
-
-
-class Via(Value):
-    """How a member authenticated."""
-
-    SESSION = "session"
-    """Signed in to the portal."""
-    API_KEY = "api_key"
-    """With a personal API key."""
-
+from ._vocabulary import MemberVia, SubjectKind
 
 _ARRAY_CLAIMS = ("permissions", "roles", "deniedPermissions", "unassignedProductPermissions")
 _MISSING: Any = object()
+_SUBJECT_KINDS = frozenset(kind.value for kind in SubjectKind)
 
 
 @dataclass(frozen=True)
@@ -49,7 +31,7 @@ class Subject:
 
     kind: SubjectKind
     member_id: str | None = None
-    via: Via | None = None
+    via: MemberVia | None = None
     service_account_id: str | None = None
     key_id: str | None = None
 
@@ -138,22 +120,29 @@ def decode_context(header: str) -> SignedContext | None:
 
     def text(key: str) -> str:
         value = claims.get(key)
-        return value if isinstance(value, str) else ""
+        if isinstance(value, str):
+            return value
+        return ""
 
-    act = claims.get("act")
-    actor_sub = act.get("sub") if isinstance(act, dict) else None
+    actor_sub = _actor_sub(claims)
     environment = claims.get("environmentId", _MISSING)
     has_environment = environment is None or isinstance(environment, str)
+    environment_id: str | None = None
+    if isinstance(environment, str):
+        environment_id = environment
+    actor = ""
+    if isinstance(actor_sub, str):
+        actor = actor_sub
     return SignedContext(
         sub=text("sub"),
         client_id=text("client_id"),
-        actor_sub=actor_sub if isinstance(actor_sub, str) else "",
+        actor_sub=actor,
         org=text("org"),
         business_id=text("businessId"),
         compiled_plan_id=text("compiledPlanId"),
         subscription_id=text("subscriptionId"),
         subscriber_id=text("subscriberId"),
-        environment_id=environment if isinstance(environment, str) else None,
+        environment_id=environment_id,
         subject_key=text("subjectKey"),
         subject_kind=text("subjectKind"),
         service_account_id=text("serviceAccountId"),
@@ -171,7 +160,8 @@ def _well_formed(claims: Mapping[str, Any]) -> bool:
         _non_blank(claims.get("sub")) is None
         or _non_blank(claims.get("org")) is None
         or _non_blank(claims.get("businessId")) is None
-        or claims.get("subjectKind") not in ("member", "service")
+        or not isinstance(claims.get("subjectKind"), str)
+        or claims.get("subjectKind") not in _SUBJECT_KINDS
         or not all(_string_array(claims, key)[1] for key in _ARRAY_CLAIMS)
     ):
         return False
@@ -188,7 +178,9 @@ def _well_formed(claims: Mapping[str, Any]) -> bool:
 
 def _actor_sub(claims: Mapping[str, Any]) -> Any:
     act = claims.get("act")
-    return act.get("sub") if isinstance(act, dict) else None
+    if isinstance(act, dict):
+        return act.get("sub")
+    return None
 
 
 def _service_subject(claims: Mapping[str, Any], sub: str) -> Subject | None:
@@ -208,12 +200,12 @@ def _service_subject(claims: Mapping[str, Any], sub: str) -> Subject | None:
 
 def _member_subject(claims: Mapping[str, Any], sub: str) -> Subject | None:
     if claims.get("act") is None:
-        return Subject(kind=SubjectKind.MEMBER, member_id=sub, via=Via.SESSION)
+        return Subject(kind=SubjectKind.MEMBER, member_id=sub, via=MemberVia.SESSION)
     # Anything that is not an object with a "sub" is refused like one without.
     key_id = _non_blank(_actor_sub(claims))
     if key_id is None:
         return None
-    return Subject(kind=SubjectKind.MEMBER, member_id=sub, via=Via.API_KEY, key_id=key_id)
+    return Subject(kind=SubjectKind.MEMBER, member_id=sub, via=MemberVia.API_KEY, key_id=key_id)
 
 
 def principal_from_context(context: SignedContext | None) -> Principal | None:
@@ -228,6 +220,10 @@ def principal_from_context(context: SignedContext | None) -> Principal | None:
     claims = context.claims
     sub, org = _non_blank(claims["sub"]), _non_blank(claims["org"])
     assert sub is not None and org is not None
-    build = _service_subject if claims["subjectKind"] == SubjectKind.SERVICE else _member_subject
-    subject = build(claims, sub)
-    return None if subject is None else Principal(org_id=org, subject=subject)
+    if claims["subjectKind"] == SubjectKind.SERVICE:
+        subject = _service_subject(claims, sub)
+    else:
+        subject = _member_subject(claims, sub)
+    if subject is None:
+        return None
+    return Principal(org_id=org, subject=subject)

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from farthershore_backend import Client, HTTPRequest, HTTPResponse, Request
+from farthershore_backend import Client, HTTPRequest, HTTPResponse, IncomingRequest
 from farthershore_backend.testing import Caller, FakePlatform, member
 
 DATA = Path(__file__).parent / "data"
@@ -48,6 +49,20 @@ class Platform(FakePlatform):
                 body[key] = value
         return {key: value for key, value in body.items() if value is not ...}
 
+    def client(self, **options: Any) -> Client:
+        """Like FakePlatform.client, and takes a test clock as ``_now`` and ``_sleep``."""
+        now = options.pop("_now", None)
+        sleep = options.pop("_sleep", None)
+        if now is None and sleep is None:
+            return super().client(**options)
+        settings: dict[str, Any] = {
+            "secret_key": self.secret_key,
+            "api_url": self.url,
+            "http_client": self.transport,
+        }
+        settings.update(options)
+        return Client._with_clock(now=now or time.time, sleep=sleep or time.sleep, **settings)
+
     def transport(self, request: HTTPRequest) -> HTTPResponse:
         path = "/" + request.url.split("/", 3)[3]
         self.calls.append(path)
@@ -75,7 +90,7 @@ class Platform(FakePlatform):
         caller: Caller | None = None,
         clock: Clock | None = None,
         **sign: Any,
-    ) -> Request:
+    ) -> IncomingRequest:
         if clock is not None:
             sign.setdefault("at", clock.now)
         headers = self.sign(
@@ -84,7 +99,9 @@ class Platform(FakePlatform):
         if content_type:
             headers["content-type"] = content_type
         path, _, query = target.partition("?")
-        return Request(method=method, path=path, raw_query=query, headers=headers, body=body)
+        return IncomingRequest(
+            method=method, path=path, raw_query=query, headers=headers, body=body
+        )
 
 
 CALLER = member("org-1", "user-1", "reports:read")

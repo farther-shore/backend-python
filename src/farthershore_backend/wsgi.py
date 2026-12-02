@@ -5,7 +5,8 @@ Wrap the app once, around every route the gateway calls::
     from farthershore_backend import Client
     from farthershore_backend.wsgi import FartherShoreMiddleware, get_context
 
-    app = FartherShoreMiddleware(app, Client())
+    fs = Client()
+    app = FartherShoreMiddleware(app, client=fs)
 """
 
 from __future__ import annotations
@@ -14,10 +15,18 @@ import io
 import logging
 from collections.abc import Callable, Iterable, Iterator
 from types import TracebackType
-from typing import Any, Optional, Union
+from typing import Any, Union
 from urllib.parse import quote
 
-from . import MAX_BODY_BYTES, Client, Context, FartherShoreError, Request, adapter, body_hash_exempt
+from . import (
+    MAX_BODY_BYTES,
+    Client,
+    Context,
+    FartherShoreError,
+    IncomingRequest,
+    adapter,
+    body_hash_exempt,
+)
 
 __all__ = [
     "FartherShoreMiddleware",
@@ -34,8 +43,34 @@ _ExcInfo = Union[tuple[type[BaseException], BaseException, TracebackType], tuple
 StartResponse = Callable[..., Callable[[bytes], object]]
 WSGIApp = Callable[[Environ, StartResponse], Iterable[bytes]]
 
-_ENVIRON_KEY = "farthershore.context"
-_logger = logging.getLogger("farthershore_backend")
+_ENVIRON_KEY = adapter.CONTEXT_KEY + ".context"
+_logger = logging.getLogger(__package__)
+_HTTP_PREFIX = "HTTP_"
+_PLATFORM_PREFIX = _HTTP_PREFIX + adapter.PLATFORM_HEADER_PREFIX.upper().replace("-", "_")
+_GET = "GET"
+_POST = "POST"
+# The environ keys this module reads.
+_RAW_TARGETS = ("RAW_URI", "REQUEST_URI")
+_SCRIPT_NAME = "SCRIPT_NAME"
+_PATH_INFO = "PATH_INFO"
+_QUERY_STRING = "QUERY_STRING"
+_CONTENT_TYPE = "CONTENT_TYPE"
+_CONTENT_LENGTH = "CONTENT_LENGTH"
+_INPUT = "wsgi.input"
+_INPUT_TERMINATED = "wsgi.input_terminated"
+_REQUEST_METHOD = "REQUEST_METHOD"
+_RESPONSE_CONTENT_TYPE = "Content-Type"
+_RESPONSE_CONTENT_LENGTH = "Content-Length"
+_REASONS = {
+    200: "OK",
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    405: "Method Not Allowed",
+    413: "Content Too Large",
+    500: "Internal Server Error",
+    503: "Service Unavailable",
+}
 
 
 def get_context(environ: Any) -> Context | None:
@@ -47,8 +82,12 @@ def get_context(environ: Any) -> Context | None:
     no caller.
     """
     environ = getattr(environ, "environ", environ)
-    context = environ.get(_ENVIRON_KEY) if isinstance(environ, dict) else None
-    return context if isinstance(context, Context) else None
+    if not isinstance(environ, dict):
+        return None
+    context = environ.get(_ENVIRON_KEY)
+    if isinstance(context, Context):
+        return context
+    return None
 
 
 def _text(value: str) -> str:
@@ -63,23 +102,26 @@ def target(environ: Environ) -> tuple[str, str]:
     the server provides it. Without one the path is re-encoded, which cannot
     tell an encoded ``/`` from a literal one.
     """
-    for key in ("RAW_URI", "REQUEST_URI"):
+    for key in _RAW_TARGETS:
         raw = environ.get(key)
         if isinstance(raw, str) and raw.startswith("/"):
             path, _, query = raw.partition("?")
             return _text(path), _text(query)
-    path = environ.get("SCRIPT_NAME", "") + environ.get("PATH_INFO", "")
+    path = environ.get(_SCRIPT_NAME, "") + environ.get(_PATH_INFO, "")
     encoded = quote(path.encode("latin-1", "replace"), safe="/!$&'()*+,;=:@")
-    return encoded or "/", _text(environ.get("QUERY_STRING", ""))
+    return encoded or "/", _text(environ.get(_QUERY_STRING, ""))
 
 
 def headers(environ: Environ) -> dict[str, str]:
     """Return the request headers of an environ, with lower-case names."""
     found: dict[str, str] = {}
     for key, value in environ.items():
-        if key.startswith("HTTP_") and isinstance(value, str):
-            found[key[5:].replace("_", "-").lower()] = _text(value)
-    for key, name in (("CONTENT_TYPE", "content-type"), ("CONTENT_LENGTH", "content-length")):
+        if key.startswith(_HTTP_PREFIX) and isinstance(value, str):
+            found[key[len(_HTTP_PREFIX) :].replace("_", "-").lower()] = _text(value)
+    for key, name in (
+        (_CONTENT_TYPE, adapter.CONTENT_TYPE_HEADER),
+        (_CONTENT_LENGTH, adapter.CONTENT_LENGTH_HEADER),
+    ):
         value = environ.get(key)
         if isinstance(value, str) and value:
             found[name] = value
@@ -92,22 +134,22 @@ def read_body(environ: Environ, limit: int) -> bytes | None:
     Returns ``None``, without buffering, when the body is larger than
     ``limit``.
     """
-    declared = adapter.declared_length(environ.get("CONTENT_LENGTH") or None)
-    stream = environ.get("wsgi.input")
+    declared = adapter.declared_length(environ.get(_CONTENT_LENGTH) or None)
+    stream = environ.get(_INPUT)
+    body = b""
     if declared is not None:
         if declared > limit:
             return None
-        body = stream.read(declared) if stream is not None and declared else b""
-    elif environ.get("wsgi.input_terminated") and stream is not None:
+        if stream is not None and declared:
+            body = stream.read(declared)
+    elif environ.get(_INPUT_TERMINATED) and stream is not None:
         body = stream.read(limit + 1)
         if len(body) > limit:
             return None
-    else:
-        # No declared body: what was verified is an empty one, so that is
-        # what the app must read.
-        body = b""
-    environ["wsgi.input"] = io.BytesIO(body)
-    environ["CONTENT_LENGTH"] = str(len(body))
+    # With no declared body, what was verified is an empty one, so that is
+    # what the app must read.
+    environ[_INPUT] = io.BytesIO(body)
+    environ[_CONTENT_LENGTH] = str(len(body))
     return body
 
 
@@ -117,8 +159,8 @@ def drain(environ: Environ, limit: int = 64 * 1024) -> None:
     Some servers reset the connection when a response is sent with request
     bytes still unread, and the caller then never sees the refusal.
     """
-    declared = adapter.declared_length(environ.get("CONTENT_LENGTH") or None)
-    stream = environ.get("wsgi.input")
+    declared = adapter.declared_length(environ.get(_CONTENT_LENGTH) or None)
+    stream = environ.get(_INPUT)
     if declared and declared <= limit and stream is not None:
         try:
             stream.read(declared)
@@ -128,20 +170,18 @@ def drain(environ: Environ, limit: int = 64 * 1024) -> None:
 
 def strip_platform_headers(environ: Environ) -> None:
     """Remove every inbound ``x-fs-*`` header from an environ."""
-    for key in [key for key in environ if key.startswith("HTTP_X_FS_")]:
+    for key in [key for key in environ if key.startswith(_PLATFORM_PREFIX)]:
         del environ[key]
 
 
 def _respond(
-    start_response: StartResponse, status: int, body: bytes, extra: Optional[dict[str, str]] = None
+    start_response: StartResponse, status: int, body: bytes, extra: dict[str, str] | None = None
 ) -> list[bytes]:
-    reason = {400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 405: "Method Not Allowed"}
-    reason.update({413: "Content Too Large", 200: "OK", 500: "Internal Server Error"})
     start_response(
-        f"{status} {reason.get(status, 'Error')}",
+        f"{status} {_REASONS.get(status, 'Error')}",
         [
-            ("Content-Type", adapter.JSON_CONTENT_TYPE),
-            ("Content-Length", str(len(body))),
+            (_RESPONSE_CONTENT_TYPE, adapter.JSON_CONTENT_TYPE),
+            (_RESPONSE_CONTENT_LENGTH, str(len(body))),
             *(extra or {}).items(),
         ],
     )
@@ -168,13 +208,12 @@ class FartherShoreMiddleware:
 
     Args:
         app: The WSGI app to protect.
-        client: The client to verify with. Defaults to ``Client()``, which
-            reads ``FS_SECRET_KEY``.
+        client: The client to verify with.
     """
 
-    def __init__(self, app: WSGIApp, client: Client | None = None) -> None:
+    def __init__(self, app: WSGIApp, client: Client) -> None:
         self.app = app
-        self.client = client if client is not None else Client()
+        self.client = client
 
     def __call__(self, environ: Environ, start_response: StartResponse) -> Iterable[bytes]:
         """Handle one request as a WSGI application."""
@@ -182,7 +221,7 @@ class FartherShoreMiddleware:
             return self.app(environ, start_response)
         path, query = target(environ)
         request_headers = headers(environ)
-        method = environ.get("REQUEST_METHOD", "GET")
+        method = environ.get(_REQUEST_METHOD, _GET)
         if path == adapter.WEBHOOK_PATH:
             return self._webhook(environ, start_response, method, request_headers)
 
@@ -192,14 +231,14 @@ class FartherShoreMiddleware:
         try:
             # An unsigned request is refused before any of its body is read.
             if request_headers.get(adapter.SIGNATURE_HEADER):
-                if body_hash_exempt(request_headers.get("content-type")):
+                if body_hash_exempt(request_headers.get(adapter.CONTENT_TYPE_HEADER)):
                     exempt = True
                 else:
                     body = read_body(environ, MAX_BODY_BYTES)
                     if body is None:
                         raise adapter.too_large()
             context = self.client.verify_request(
-                Request(
+                IncomingRequest(
                     method=method,
                     path=path,
                     raw_query=query,
@@ -238,7 +277,8 @@ class FartherShoreMiddleware:
             result = self.app(environ, start_with_usage)
         except FartherShoreError as error:
             try:
-                if not state.is_open():
+                if not state.is_open() or not adapter.answers(error):
+                    _abandon(state, context)
                     raise
                 return refuse(error)
             finally:
@@ -257,10 +297,10 @@ class FartherShoreMiddleware:
         request_headers: dict[str, str],
     ) -> Iterable[bytes]:
         body: bytes | None = b""
-        if method == "POST":
+        if method == _POST:
             body = read_body(environ, adapter.WEBHOOK_MAX_BODY_BYTES)
         if body is None:
-            return _respond(start_response, 413, adapter.json_body({"error": "payload_too_large"}))
+            return _respond(start_response, *adapter.payload_too_large())
         response = self.client.handle_webhook(method, request_headers, body)
         return _respond(
             start_response,
@@ -303,7 +343,8 @@ class _Body:
         try:
             yield from self._result
         except FartherShoreError as error:
-            if not self._state.is_open():
+            if not self._state.is_open() or not adapter.answers(error):
+                _abandon(self._state, self._context)
                 raise
             yield from self._refuse(error)
         except BaseException:

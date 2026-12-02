@@ -24,4 +24,4 @@ def transport(request: HTTPRequest) -> HTTPResponse:
     return response
 
 
-app = reference_apps.wsgi_app(platform.client(transport=transport), lambda: None)
+app = reference_apps.wsgi_app(platform.client(http_client=transport), lambda: None)

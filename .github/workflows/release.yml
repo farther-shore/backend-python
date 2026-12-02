@@ -151,28 +151,3 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           skip-existing: true
-
-  verify:
-    name: Wait for the version on PyPI
-    needs: [build, publish]
-    if: needs.build.outputs.published == 'false'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Install the published version
-        env:
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          set -euo pipefail
-          python3 -m venv /tmp/verify
-          for attempt in $(seq 1 30); do
-            if /tmp/verify/bin/python -m pip install --quiet --no-cache-dir "farthershore-backend==${VERSION}"; then
-              GOT="$(cd /tmp && /tmp/verify/bin/python -c 'import farthershore_backend as sdk; print(sdk.__version__)')"
-              test "$GOT" = "$VERSION"
-              echo "farthershore-backend ${VERSION} installs from PyPI"
-              exit 0
-            fi
-            sleep 20
-          done
-          echo "::error::farthershore-backend ${VERSION} did not appear on PyPI within ten minutes"
-          exit 1

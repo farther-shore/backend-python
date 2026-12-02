@@ -10,13 +10,12 @@ from typing import Any, Generic, TypeVar
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from . import _wire
+from . import _names, _wire
 from ._environments import EnvironmentSelector, narrowing
-from ._errors import Code, FartherShoreError
-from ._http import HTTPRequest, HTTPResponse, Transport
-from ._values import Value
+from ._errors import FartherShoreError
+from ._http import HTTPClient, HTTPRequest, HTTPResponse
+from ._vocabulary import SECRET_KEY_ENV, EnvironmentKind, ErrorCode
 
-SECRET_KEY_ENV = "FS_SECRET_KEY"
 BOOTSTRAP_PATH = "/v1/runtime/bootstrap"
 
 BOOTSTRAP_TIMEOUT = 10.0
@@ -38,40 +37,36 @@ JWKS_UNKNOWN_KEY_INTERVAL = 10.0
 
 KNOWN_RUNTIME_CODES = frozenset(
     {
-        Code.MISSING_SIGNATURE,
-        Code.MALFORMED_SIGNATURE,
-        Code.UNKNOWN_KEY_ID,
-        Code.JWKS_UNAVAILABLE,
-        Code.BAD_SIGNATURE,
-        Code.BODY_HASH_MISMATCH,
-        Code.ROUTE_MISMATCH,
-        Code.CLOCK_SKEW,
-        Code.EXPIRED_SIGNATURE,
-        Code.REPLAYED_NONCE,
-        Code.BODY_TOO_LARGE,
-        Code.ENVIRONMENT_MISMATCH,
-        Code.ENVIRONMENT_UNKNOWN,
-        Code.MISSING_TOKEN,
-        Code.INVALID_TOKEN,
-        Code.CONTEXT_UNVERIFIED,
-        Code.MEMBER_SUBJECT_REQUIRED,
-        Code.SERVICE_SUBJECT_REQUIRED,
-        Code.SURFACE_NOT_ALLOWED,
+        ErrorCode.MISSING_SIGNATURE,
+        ErrorCode.MALFORMED_SIGNATURE,
+        ErrorCode.UNKNOWN_KEY_ID,
+        ErrorCode.JWKS_UNAVAILABLE,
+        ErrorCode.BAD_SIGNATURE,
+        ErrorCode.BODY_HASH_MISMATCH,
+        ErrorCode.ROUTE_MISMATCH,
+        ErrorCode.CLOCK_SKEW,
+        ErrorCode.EXPIRED_SIGNATURE,
+        ErrorCode.REPLAYED_NONCE,
+        ErrorCode.BODY_TOO_LARGE,
+        ErrorCode.ENVIRONMENT_MISMATCH,
+        ErrorCode.ENVIRONMENT_UNKNOWN,
+        ErrorCode.MISSING_TOKEN,
+        ErrorCode.INVALID_TOKEN,
+        ErrorCode.CONTEXT_UNVERIFIED,
+        ErrorCode.MEMBER_SUBJECT_REQUIRED,
+        ErrorCode.SERVICE_SUBJECT_REQUIRED,
+        ErrorCode.SURFACE_NOT_ALLOWED,
     }
 )
 
 T = TypeVar("T")
+_ENVIRONMENT_KINDS = frozenset(kind.value for kind in EnvironmentKind)
+# The key of "accepts" that says whether production is served.
+_ACCEPTS_PRODUCTION = EnvironmentKind.PRODUCTION.value
 
 
 class WouldBlock(Exception):
     """A network call is needed and the caller asked not to make one."""
-
-
-class EnvironmentKind(Value):
-    """Whether an environment is production or a preview."""
-
-    PRODUCTION = "production"
-    PREVIEW = "preview"
 
 
 @dataclass(frozen=True)
@@ -166,7 +161,7 @@ class Config:
 
 
 def _invalid(message: str) -> FartherShoreError:
-    return FartherShoreError(Code.JWKS_UNAVAILABLE, message)
+    return FartherShoreError(ErrorCode.JWKS_UNAVAILABLE, message)
 
 
 def _parse_environments(raw: Any) -> tuple[Environment, ...]:
@@ -184,8 +179,9 @@ def _parse_environments(raw: Any) -> tuple[Environment, ...]:
             not (identifier is None or (isinstance(identifier, str) and identifier))
             or not (isinstance(slug, str) and slug)
             or not (isinstance(name, str) and name)
-            or kind not in ("production", "preview")
-            or (kind == "production") != (identifier is None)
+            or not isinstance(kind, str)
+            or kind not in _ENVIRONMENT_KINDS
+            or (kind == EnvironmentKind.PRODUCTION) != (identifier is None)
             or not (branch is None or isinstance(branch, str))
             or identifier in seen
         ):
@@ -212,11 +208,11 @@ def _parse_accepts(environment: dict[str, Any]) -> Accepts:
     if isinstance(non_production, str):
         if non_production != "all":
             raise ValueError("unknown nonProduction value")
-        return Accepts(production=raw.get("production") is True, all_non_production=True)
+        return Accepts(production=raw.get(_ACCEPTS_PRODUCTION) is True, all_non_production=True)
     ids = non_production or []
     if not all(isinstance(item, str) for item in ids):
         raise ValueError("nonProduction must list environment ids")
-    return Accepts(production=raw.get("production") is True, non_production=frozenset(ids))
+    return Accepts(production=raw.get(_ACCEPTS_PRODUCTION) is True, non_production=frozenset(ids))
 
 
 def _bounded_seconds(value: Any, limit: int) -> int:
@@ -243,7 +239,9 @@ def parse_config(body: Any) -> Config:
         ):
             raise _invalid("bootstrap response must include backendIds containing backend.id")
         lock = body.get("lock")
-        version = lock.get("lockVersion") if isinstance(lock, dict) else None
+        version = None
+        if isinstance(lock, dict):
+            version = lock.get("lockVersion")
         if (
             not isinstance(lock, dict)
             or not (isinstance(lock.get("surfaceHash"), str) and lock["surfaceHash"])
@@ -258,6 +256,12 @@ def parse_config(body: Any) -> Config:
         metering = body.get("metering") or {}
         post_stream = metering.get("postStreamRouteIds")
         refresh_after = body.get("refreshAfterSeconds")
+        post_stream_route_ids = None
+        if post_stream is not None:
+            post_stream_route_ids = frozenset(post_stream)
+        refresh_after_seconds = 0.0
+        if isinstance(refresh_after, (int, float)):
+            refresh_after_seconds = float(refresh_after)
         return Config(
             environments=environments,
             business_id=str(body["business"]["id"]),
@@ -289,14 +293,11 @@ def parse_config(body: Any) -> Config:
                 credential=str(metering.get("credential") or ""),
                 allowed_meters=frozenset(metering.get("allowedMeters") or ()),
                 per_event_max=float(metering.get("perEventMax") or 0),
-                post_stream_route_ids=None if post_stream is None else frozenset(post_stream),
+                post_stream_route_ids=post_stream_route_ids,
             ),
             route_ids=frozenset(route["id"] for route in body.get("routes") or ()),
             policy_version=str(body.get("policyVersion") or ""),
-            refresh_after_seconds=max(
-                float(refresh_after) if isinstance(refresh_after, (int, float)) else 0.0,
-                BOOTSTRAP_MIN_REFRESH,
-            ),
+            refresh_after_seconds=max(refresh_after_seconds, BOOTSTRAP_MIN_REFRESH),
         )
     except FartherShoreError:
         raise
@@ -347,12 +348,15 @@ def error_body(response: HTTPResponse) -> tuple[str, str]:
         body = _wire.loads_strict(response.body)
         error = body["error"]
         code, message = error.get("code"), error.get("message")
-        return (
-            code if isinstance(code, str) else "",
-            message.strip() if isinstance(message, str) else "",
-        )
     except (ValueError, KeyError, TypeError, AttributeError):
         return "", ""
+    platform_code = ""
+    if isinstance(code, str):
+        platform_code = code
+    platform_message = ""
+    if isinstance(message, str):
+        platform_message = message.strip()
+    return platform_code, platform_message
 
 
 class BootstrapClient:
@@ -362,7 +366,7 @@ class BootstrapClient:
         secret_key: str,
         endpoint: str,
         request_body: bytes,
-        transport: Transport,
+        transport: HTTPClient,
         now: Callable[[], float],
         environments: Any = None,
     ) -> None:
@@ -426,7 +430,7 @@ class BootstrapClient:
             if self._cached is not None and self._now() - self._fetched_at < BOOTSTRAP_MAX_STALE:
                 return self._cached
         raise FartherShoreError(
-            Code.JWKS_UNAVAILABLE,
+            ErrorCode.JWKS_UNAVAILABLE,
             f"bootstrap refresh failed with stale cached authorization metadata: {reason}",
         )
 
@@ -438,12 +442,12 @@ class BootstrapClient:
         try:
             response = self._transport(
                 HTTPRequest(
-                    method="POST",
+                    method=_names.METHOD_POST,
                     url=self._endpoint,
                     headers={
-                        "Authorization": f"Bearer {self._secret_key}",
-                        "Content-Type": "application/json",
-                        "Accept": "application/json",
+                        _names.HEADER_AUTHORIZATION: _names.BEARER + self._secret_key,
+                        _names.HEADER_CONTENT_TYPE: _names.JSON,
+                        _names.HEADER_ACCEPT: _names.JSON,
                     },
                     body=self._request_body,
                     timeout=BOOTSTRAP_TIMEOUT,
@@ -451,15 +455,15 @@ class BootstrapClient:
             )
         except Exception as error:
             return self._failed(
-                FartherShoreError(Code.JWKS_UNAVAILABLE, f"bootstrap request failed: {error}"),
+                FartherShoreError(ErrorCode.JWKS_UNAVAILABLE, f"bootstrap request failed: {error}"),
                 fallback=True,
             )
 
         if not 200 <= response.status <= 299:
             platform_code, message = error_body(response)
-            code, detail = Code.JWKS_UNAVAILABLE, "no error body"
+            code, detail = ErrorCode.JWKS_UNAVAILABLE, "no error body"
             if platform_code in KNOWN_RUNTIME_CODES:
-                code, detail = Code(platform_code), message or platform_code
+                code, detail = ErrorCode(platform_code), message or platform_code
             elif platform_code:
                 detail = f"{message or 'request failed'} (platform code: {platform_code})"
             elif message:
@@ -467,10 +471,9 @@ class BootstrapClient:
             if response.status in (401, 403):
                 return self._failed(
                     FartherShoreError(
-                        Code.INVALID_TOKEN,
+                        ErrorCode.INVALID_TOKEN,
                         f"{SECRET_KEY_ENV} was rejected by the platform "
                         f"(HTTP {response.status}): {detail}",
-                        status=response.status,
                     ),
                     fallback=False,
                 )
@@ -478,7 +481,6 @@ class BootstrapClient:
                 FartherShoreError(
                     code,
                     f"bootstrap returned HTTP {response.status}: {detail}",
-                    status=response.status,
                 ),
                 fallback=True,
             )
@@ -501,7 +503,7 @@ class JWKSClient:
     have been revoked.
     """
 
-    def __init__(self, *, url: str, transport: Transport, now: Callable[[], float]) -> None:
+    def __init__(self, *, url: str, transport: HTTPClient, now: Callable[[], float]) -> None:
         self._url = url
         self._transport = transport
         self._now = now
@@ -564,12 +566,12 @@ class JWKSClient:
     @staticmethod
     def _unknown(kid: str) -> FartherShoreError:
         return FartherShoreError(
-            Code.UNKNOWN_KEY_ID, f"signing key {kid!r} is not present in the key set"
+            ErrorCode.UNKNOWN_KEY_ID, f"signing key {kid!r} is not present in the key set"
         )
 
     def _hard_stale(self, reason: str) -> FartherShoreError:
         return FartherShoreError(
-            Code.JWKS_UNAVAILABLE,
+            ErrorCode.JWKS_UNAVAILABLE,
             f"the gateway's key set is {int(self._age())}s old, past the "
             f"{int(JWKS_HARD_STALE)}s limit, and {reason}",
         )
@@ -600,7 +602,7 @@ class JWKSClient:
         with self._lock:
             if not self._fetched:
                 raise FartherShoreError(
-                    Code.JWKS_UNAVAILABLE,
+                    ErrorCode.JWKS_UNAVAILABLE,
                     f"the gateway's keys are unavailable on a cold cache: {reason}",
                 )
             if self._age() >= JWKS_HARD_STALE:
@@ -609,9 +611,9 @@ class JWKSClient:
     def _download(self) -> dict[str, Ed25519PublicKey]:
         response = self._transport(
             HTTPRequest(
-                method="GET",
+                method=_names.METHOD_GET,
                 url=self._url,
-                headers={"Accept": "application/json"},
+                headers={_names.HEADER_ACCEPT: _names.JSON},
                 timeout=JWKS_TIMEOUT,
             )
         )
@@ -622,7 +624,9 @@ class JWKSClient:
             raise ValueError("key endpoint returned a malformed key set")
         keys: dict[str, Ed25519PublicKey] = {}
         for jwk in document["keys"]:
-            kid = jwk.get("kid") if isinstance(jwk, dict) else None
+            if not isinstance(jwk, dict):
+                continue
+            kid = jwk.get("kid")
             if not isinstance(kid, str) or not kid:
                 continue
             try:

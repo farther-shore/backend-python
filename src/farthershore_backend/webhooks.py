@@ -4,9 +4,13 @@ The middleware answers ``POST /_fs/webhooks`` and calls the handlers
 registered with :meth:`farthershore_backend.Client.on`. This module holds the
 types those handlers receive::
 
-    from farthershore_backend.webhooks import EventType, SubscriptionCreatedData, WebhookEvent
+    from farthershore_backend.webhooks import (
+        SubscriptionCreatedData,
+        WebhookEvent,
+        WebhookEventType,
+    )
 
-    @fs.on(EventType.SUBSCRIPTION_CREATED)
+    @fs.on(WebhookEventType.SUBSCRIPTION_CREATED)
     def provision(event: WebhookEvent[SubscriptionCreatedData]) -> None:
         create_workspace(event.data["subscriptionId"])
 
@@ -17,18 +21,16 @@ from __future__ import annotations
 
 from typing import TypedDict
 
-from ._webhooks import (
-    EventType,
-    WebhookClaim,
+from ._errors import WebhookVerificationError
+from ._vocabulary import (
     WebhookClaimState,
-    WebhookDelivery,
-    WebhookEvent,
-    WebhookResponse,
-    WebhookStore,
-    WebhookVerificationError,
+    WebhookEventType,
+    WebhookOutcome,
     WebhookVerificationReason,
-    verify_webhook,
 )
+from ._webhook_events import WebhookEvent
+from ._webhook_signing import WebhookDelivery, verify_webhook
+from ._webhook_store import WebhookClaim, WebhookResponse, WebhookStore
 
 __all__ = [
     "BalanceData",
@@ -36,7 +38,6 @@ __all__ = [
     "CustomerDeletedData",
     "CustomerMemberData",
     "EntitlementChangedData",
-    "EventType",
     "PaymentData",
     "SubscriptionCanceledData",
     "SubscriptionCreatedData",
@@ -46,6 +47,8 @@ __all__ = [
     "WebhookClaimState",
     "WebhookDelivery",
     "WebhookEvent",
+    "WebhookEventType",
+    "WebhookOutcome",
     "WebhookResponse",
     "WebhookStore",
     "WebhookTestData",

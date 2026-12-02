@@ -11,7 +11,9 @@ from django.urls import path
 from django.views.decorators.http import require_GET, require_POST
 
 import reference_apps
-from farthershore_backend.django import get_context, require_principal
+from farthershore_backend import ErrorCode
+from farthershore_backend import require_principal as _require_principal
+from farthershore_backend.django import get_context
 from reference_apps import CALL, keep_alive, platform_headers, tokens
 
 
@@ -24,10 +26,16 @@ class ReadsHeadersFirst:
         return self.get_response(request)
 
 
+def require_principal(request: HttpRequest, permission: str | None = None) -> Any:
+    return _require_principal(get_context(request), permission=permission)
+
+
 def visible_headers(request: HttpRequest) -> list[str]:
     names = list(request.headers) + list(request.META)
     for name, _ in getattr(request, "scope", {}).get("headers", ()):
-        names.append(name.decode() if isinstance(name, bytes) else name)
+        if isinstance(name, bytes):
+            name = name.decode()
+        names.append(name)
     return names
 
 
@@ -38,7 +46,7 @@ def echo(request: HttpRequest) -> JsonResponse:
     try:
         body = json.loads(request.body)
     except ValueError:
-        return JsonResponse({"error": "invalid_json"}, status=400)
+        return JsonResponse({"error": ErrorCode.INVALID_JSON}, status=400)
     verified.report(CALL)
     assert get_context(request) is verified
     return JsonResponse(
@@ -86,8 +94,9 @@ def stream(request: HttpRequest) -> StreamingHttpResponse:
             yield chunk
         await meter.end_async()
 
-    parts = body_async() if hasattr(request, "scope") else body()
-    return StreamingHttpResponse(parts, content_type="text/plain")
+    if hasattr(request, "scope"):
+        return StreamingHttpResponse(body_async(), content_type="text/plain")
+    return StreamingHttpResponse(body(), content_type="text/plain")
 
 
 @require_GET
@@ -104,8 +113,9 @@ def stream_forever(request: HttpRequest) -> StreamingHttpResponse:
         yield b"x"
         await asyncio.Event().wait()
 
-    parts = body_async() if hasattr(request, "scope") else body()
-    return StreamingHttpResponse(parts, content_type="text/plain")
+    if hasattr(request, "scope"):
+        return StreamingHttpResponse(body_async(), content_type="text/plain")
+    return StreamingHttpResponse(body(), content_type="text/plain")
 
 
 urlpatterns = [

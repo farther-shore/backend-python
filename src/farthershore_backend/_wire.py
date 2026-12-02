@@ -15,24 +15,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
-HEADER_SIGNATURE = "x-fs-signature"
-HEADER_KEY_ID = "x-fs-key-id"
-HEADER_REQUEST_ID = "x-fs-request-id"
-HEADER_TIMESTAMP = "x-fs-timestamp"
-HEADER_BUSINESS_ID = "x-fs-business-id"
-HEADER_ENVIRONMENT_ID = "x-fs-environment-id"
-HEADER_BACKEND_ID = "x-fs-backend-id"
-HEADER_ROUTE_ID = "x-fs-route-id"
-HEADER_POLICY_VERSION = "x-fs-policy-version"
-HEADER_BODY_HASH = "x-fs-body-hash"
-HEADER_CONTEXT = "x-fs-context"
-
-HEADER_METERING = "x-fs-metering"
-HEADER_METERING_SIGNATURE = "x-fs-metering-sig"
-HEADER_METERING_TOKEN = "x-fs-metering-token"
-
-HEADER_PREFIX = "x-fs-"
-
 MAX_BODY_BYTES = 10 * 1024 * 1024
 EMPTY_BODY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 STREAMING_BODY_HASH = "STREAM"
@@ -174,7 +156,9 @@ def decode_context(header: str) -> dict[str, Any] | None:
         claims = loads_strict(decode_base64url(segment))
     except (ValueError, RecursionError):
         return None
-    return claims if isinstance(claims, dict) else None
+    if isinstance(claims, dict):
+        return claims
+    return None
 
 
 def encode_context(claims: dict[str, Any]) -> str:
@@ -182,9 +166,10 @@ def encode_context(claims: dict[str, Any]) -> str:
     return _CONTEXT_PREFIX + encode_base64url(data) + _CONTEXT_SUFFIX
 
 
-def secret_key_kind(key: str) -> str | None:
-    if key.startswith("fsrt_live_"):
-        return "live"
-    if key.startswith("fsrt_test_"):
-        return "test"
-    return None
+LIVE_KEY_PREFIX = "fsrt_live_"
+TEST_KEY_PREFIX = "fsrt_test_"
+
+
+def is_secret_key(key: str) -> bool:
+    """Return whether a value has the shape of a backend secret key."""
+    return key.startswith((LIVE_KEY_PREFIX, TEST_KEY_PREFIX))

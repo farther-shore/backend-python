@@ -18,6 +18,13 @@ _METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"
 _ORDER = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz"
 _RANK = {character: index for index, character in enumerate(_ORDER)}
 _PARAMETER = re.compile(r"[<{][^<>{}]+[>}]")
+# A parameter that matches the rest of the path, in the platform's form.
+_REST = "{__fs_rest}"
+# What a path segment is, for the platform's route order.
+_GREEDY = "greedy"
+_SINGLE = "single"
+_PARAM = "param"
+_LITERAL = "literal"
 
 
 @dataclass(frozen=True)
@@ -45,7 +52,7 @@ def _collation_key(text: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
 
 def _segment(segment: str) -> str:
     if segment == "**":
-        return "{__fs_rest}"
+        return _REST
     if segment == "*":
         return "{splat}"
     if segment.startswith(":"):
@@ -60,7 +67,9 @@ def normalize_path(path: str) -> str:
     if path in ("", "/"):
         return "/"
     joined = "/".join(_segment(part) for part in path.split("/") if part)
-    return "/" + joined if path.startswith("/") else joined
+    if path.startswith("/"):
+        return "/" + joined
+    return joined
 
 
 def path_from_template(template: str, *, flask: bool = False) -> str:
@@ -78,7 +87,9 @@ def path_from_template(template: str, *, flask: bool = False) -> str:
             converter = converter.split("(", 1)[0]
         else:
             name, _, converter = whole[1:-1].partition(":")
-        return "{__fs_rest}" if converter == "path" else "{" + name + "}"
+        if converter == "path":
+            return _REST
+        return "{" + name + "}"
 
     return normalize_path(_PARAMETER.sub(replace, template))
 
@@ -94,17 +105,19 @@ def canonical_routes(routes: Iterable[tuple[str, str]]) -> list[tuple[str, str]]
 
 
 def _segment_kind(segment: str) -> str:
-    if segment in ("**", "{__fs_rest}"):
-        return "greedy"
+    if segment in ("**", _REST):
+        return _GREEDY
     if segment == "*":
-        return "single"
+        return _SINGLE
     if segment.startswith(":"):
-        return "param" if len(segment) >= 2 else "literal"
+        if len(segment) >= 2:
+            return _PARAM
+        return _LITERAL
     if len(segment) >= 3 and (
         (segment[0] == "{" and segment[-1] == "}") or (segment[0] == "[" and segment[-1] == "]")
     ):
-        return "param"
-    return "literal"
+        return _PARAM
+    return _LITERAL
 
 
 def _precedence(route: tuple[str, str]) -> tuple[Any, ...]:
@@ -116,8 +129,8 @@ def _precedence(route: tuple[str, str]) -> tuple[Any, ...]:
     method, path = route
     kinds = [_segment_kind(part) for part in path.split("/") if part]
     return (
-        -kinds.count("literal"),
-        kinds.count("greedy"),
+        -kinds.count(_LITERAL),
+        kinds.count(_GREEDY),
         -len(kinds),
         method == "*",
         _collation_key(method),

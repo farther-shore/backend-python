@@ -7,10 +7,12 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Protocol
 
-from . import _wire
-from ._errors import Code, ReportError, Transport, UsageError
+from . import _names, _wire
+from ._errors import ReportError, UsageError
+from ._vocabulary import ErrorCode, Transport
 
 MEASUREMENTS_VERSION = 1
 _MAX_UNITS_ENTRIES = 16
@@ -44,19 +46,24 @@ _RESERVED_KEYS = frozenset(
 )
 
 Measurement = dict[str, Any]
+# The keys of one measurement on the wire.
+_METER = "meter"
+_VALUES = "values"
+_DIMS = "dims"
 Deliver = Callable[[list[Measurement], "dict[str, str] | None"], None]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class Usage:
     """One report of what a request used.
 
     Report measurements, never money: ``values`` are observed facts such as
-    tokens or rows, and the platform owns what they cost.
+    tokens or rows, and the platform owns what they cost. Every field is a
+    keyword, and a malformed report is refused when it is built::
 
-    Set ``meter`` and ``values`` to report a measurement. Set
-    ``units_consumed``, alone or alongside a measurement, when the route's
-    cost is reported by the backend.
+        Usage(meter="model_usage", values={"input_tokens": 1200})
+        Usage(meter="model_usage", values={"input_tokens": 1200}, dims={"model": "fast"})
+        Usage(units_consumed={"credits": "7.5"})
 
     Attributes:
         meter: The meter's key as declared in the business, such as
@@ -68,18 +75,39 @@ class Usage:
             one set.
         units_consumed: What the request consumed of the business's usage
             unit, keyed by unit, as exact decimal strings such as
-            ``{"credits": "7.5"}``.
+            ``{"credits": "7.5"}``. Set it alone, or alongside a measurement,
+            when the route's cost is reported by the backend.
+
+    Raises:
+        UsageError: The report is malformed.
     """
 
-    meter: str = ""
+    meter: str | None = None
     values: Mapping[str, int] | None = None
     dims: Mapping[str, str] | None = None
     units_consumed: Mapping[str, str] | None = None
 
+    def __post_init__(self) -> None:
+        # Keep a read-only copy of each map, so the report that was validated
+        # is the one sent, even if the caller changes its own dict later.
+        for name in ("values", "dims", "units_consumed"):
+            value = getattr(self, name)
+            if isinstance(value, Mapping):
+                object.__setattr__(self, name, MappingProxyType(dict(value)))
+        if self.meter is None and self.values is None and self.units_consumed is None:
+            raise UsageError(
+                ErrorCode.INVALID_METER_KEY,
+                "a Usage names a meter and its values, or units_consumed",
+            )
+        if self.units_consumed is not None:
+            _validate_units(self.units_consumed)
+        if not self._units_only():
+            _validate_measurement(self)
+
     def _units_only(self) -> bool:
         return (
             self.units_consumed is not None
-            and not self.meter
+            and self.meter is None
             and self.values is None
             and self.dims is None
         )
@@ -123,16 +151,18 @@ def _validate_measurement(usage: Usage) -> Measurement:
         or usage.meter in _RESERVED_KEYS
     ):
         raise UsageError(
-            Code.INVALID_METER_KEY,
+            ErrorCode.INVALID_METER_KEY,
             f"meter key {usage.meter!r} must be 1-64 lowercase alphanumeric characters "
             "or underscores",
         )
     if not usage.values:
-        raise UsageError(Code.INVALID_METER_KEY, "a report requires at least one measure in values")
+        raise UsageError(
+            ErrorCode.INVALID_METER_KEY, "a report requires at least one measure in values"
+        )
     for measure, value in usage.values.items():
         if not isinstance(measure, str) or not _KEY.fullmatch(measure) or measure in _RESERVED_KEYS:
             raise UsageError(
-                Code.INVALID_METER_KEY,
+                ErrorCode.INVALID_METER_KEY,
                 f"measure key {measure!r} must be 1-64 lowercase alphanumeric characters "
                 "or underscores",
             )
@@ -142,47 +172,47 @@ def _validate_measurement(usage: Usage) -> Measurement:
             or not 0 <= value <= _MAX_SAFE_INTEGER
         ):
             raise UsageError(
-                Code.INVALID_METER_VALUE,
+                ErrorCode.INVALID_METER_VALUE,
                 f"values[{measure!r}] must be a non-negative integer no larger than 2^53-1",
             )
     for dimension, selector in (usage.dims or {}).items():
         if not isinstance(dimension, str) or not _KEY.fullmatch(dimension):
             raise UsageError(
-                Code.INVALID_METER_KEY,
+                ErrorCode.INVALID_METER_KEY,
                 f"dimension key {dimension!r} must be 1-64 lowercase alphanumeric "
                 "characters or underscores",
             )
         if not isinstance(selector, str) or not _DIM_VALUE.fullmatch(selector):
             raise UsageError(
-                Code.INVALID_METER_KEY,
+                ErrorCode.INVALID_METER_KEY,
                 f"dims[{dimension!r}] must be a 1-128 character selector value",
             )
-    measurement: Measurement = {"meter": usage.meter, "values": dict(sorted(usage.values.items()))}
+    measurement: Measurement = {_METER: usage.meter, _VALUES: dict(sorted(usage.values.items()))}
     if usage.dims:
-        measurement["dims"] = dict(sorted(usage.dims.items()))
+        measurement[_DIMS] = dict(sorted(usage.dims.items()))
     return measurement
 
 
 def _validate_units(units: Mapping[str, str]) -> None:
     if not units:
         raise UsageError(
-            Code.INVALID_UNITS_CONSUMED, "units_consumed must name at least one usage unit"
+            ErrorCode.INVALID_UNITS_CONSUMED, "units_consumed must name at least one usage unit"
         )
     if len(units) > _MAX_UNITS_ENTRIES:
         raise UsageError(
-            Code.INVALID_UNITS_CONSUMED,
+            ErrorCode.INVALID_UNITS_CONSUMED,
             f"units_consumed may name at most {_MAX_UNITS_ENTRIES} usage units",
         )
     for key, value in units.items():
         if not isinstance(key, str) or not _UNIT_KEY.fullmatch(key) or key in _RESERVED_KEYS:
             raise UsageError(
-                Code.INVALID_UNITS_CONSUMED,
+                ErrorCode.INVALID_UNITS_CONSUMED,
                 f"units_consumed key {key!r} must be a usage unit key (1-128 letters, "
                 "digits, underscores or hyphens)",
             )
         if not isinstance(value, str) or not _UNIT_VALUE.fullmatch(value):
             raise UsageError(
-                Code.INVALID_UNITS_CONSUMED,
+                ErrorCode.INVALID_UNITS_CONSUMED,
                 f"units_consumed[{key!r}] must be a non-negative decimal string with at "
                 'most 9 whole and 9 fractional digits, such as "12.5"',
             )
@@ -199,7 +229,7 @@ def _sum_units(*all_units: Mapping[str, str] | None) -> dict[str, str] | None:
         return None
     if len(totals) > _MAX_UNITS_ENTRIES:
         raise UsageError(
-            Code.INVALID_UNITS_CONSUMED,
+            ErrorCode.INVALID_UNITS_CONSUMED,
             f"one request may report at most {_MAX_UNITS_ENTRIES} usage units",
         )
     out: dict[str, str] = {}
@@ -211,14 +241,15 @@ def _sum_units(*all_units: Mapping[str, str] | None) -> dict[str, str] | None:
             text += "." + digits
         if not _UNIT_VALUE.fullmatch(text):
             raise UsageError(
-                Code.INVALID_UNITS_CONSUMED, f"units_consumed[{key!r}] total exceeds 9 whole digits"
+                ErrorCode.INVALID_UNITS_CONSUMED,
+                f"units_consumed[{key!r}] total exceeds 9 whole digits",
             )
         out[key] = text
     return out
 
 
 def _dims_of(measurement: Measurement) -> dict[str, str]:
-    dims: dict[str, str] = measurement.get("dims") or {}
+    dims: dict[str, str] = measurement.get(_DIMS) or {}
     return dims
 
 
@@ -226,17 +257,18 @@ def merge(measurements: Sequence[Measurement]) -> list[Measurement]:
     """Combine a request's measurements into one per meter, summing its measures."""
     merged: dict[str, Measurement] = {}
     for measurement in measurements:
-        existing = merged.get(measurement["meter"])
+        existing = merged.get(measurement[_METER])
         if existing is None:
-            merged[measurement["meter"]] = {**measurement, "values": dict(measurement["values"])}
+            merged[measurement[_METER]] = {**measurement, _VALUES: dict(measurement[_VALUES])}
             continue
-        values = existing["values"]
-        for measure, value in measurement["values"].items():
+        values = existing[_VALUES]
+        for measure, value in measurement[_VALUES].items():
             values[measure] = values.get(measure, 0) + value
-        existing["values"] = dict(sorted(values.items()))
+        existing[_VALUES] = dict(sorted(values.items()))
     if len(merged) > _MAX_MEASUREMENTS:
         raise UsageError(
-            Code.INVALID_METER_VALUE, f"one request may report at most {_MAX_MEASUREMENTS} meters"
+            ErrorCode.INVALID_METER_VALUE,
+            f"one request may report at most {_MAX_MEASUREMENTS} meters",
         )
     return list(merged.values())
 
@@ -244,13 +276,13 @@ def merge(measurements: Sequence[Measurement]) -> list[Measurement]:
 def meter_totals(measurements: Sequence[Measurement]) -> dict[str, int]:
     totals: dict[str, int] = {}
     for measurement in measurements:
-        meter = measurement["meter"]
-        totals[meter] = totals.get(meter, 0) + sum(measurement["values"].values())
+        meter = measurement[_METER]
+        totals[meter] = totals.get(meter, 0) + sum(measurement[_VALUES].values())
         if totals[meter] > _MAX_SAFE_INTEGER or any(
-            value > _MAX_SAFE_INTEGER for value in measurement["values"].values()
+            value > _MAX_SAFE_INTEGER for value in measurement[_VALUES].values()
         ):
             raise UsageError(
-                Code.INVALID_METER_VALUE, f"the total reported for {meter!r} exceeds 2^53-1"
+                ErrorCode.INVALID_METER_VALUE, f"the total reported for {meter!r} exceeds 2^53-1"
             )
     return dict(sorted(totals.items()))
 
@@ -293,21 +325,20 @@ class Reporter:
     def prepare(self, usage: Sequence[Usage]) -> ReportResult | Callable[[], ReportResult]:
         """Validate and stamp the usage, or return the call that delivers it."""
         if not usage:
-            raise UsageError(Code.INVALID_METER_KEY, "report needs at least one Usage")
+            raise UsageError(ErrorCode.INVALID_METER_KEY, "report needs at least one Usage")
         measurements: list[Measurement] = []
         unit_maps: list[Mapping[str, str]] = []
         for entry in usage:
             if not isinstance(entry, Usage):
-                raise UsageError(Code.INVALID_METER_KEY, "report takes Usage values")
+                raise UsageError(ErrorCode.INVALID_METER_KEY, "report takes Usage values")
             if entry.units_consumed is not None:
-                _validate_units(entry.units_consumed)
                 unit_maps.append(entry.units_consumed)
             if entry._units_only():
                 continue
             measurement = _validate_measurement(entry)
             if measurements and _dims_of(measurements[0]) != _dims_of(measurement):
                 raise UsageError(
-                    Code.INVALID_METER_VALUE,
+                    ErrorCode.INVALID_METER_VALUE,
                     "one report carries one set of dims: report each set on its own request",
                 )
             measurements.append(measurement)
@@ -353,7 +384,9 @@ class Reporter:
 
     def report(self, usage: Sequence[Usage]) -> ReportResult:
         step = self.prepare(usage)
-        return step if isinstance(step, ReportResult) else step()
+        if isinstance(step, ReportResult):
+            return step
+        return step()
 
     def _stamp(self, measurements: list[Measurement], units: dict[str, str] | None) -> bool:
         """Write the request's whole usage so far onto the response headers."""
@@ -377,9 +410,9 @@ class Reporter:
         body = dumps(payload)
         if not response.set(
             {
-                _wire.HEADER_METERING: body.decode("ascii"),
-                _wire.HEADER_METERING_SIGNATURE: _wire.hmac_base64url(body, self._secret_key),
-                _wire.HEADER_METERING_TOKEN: self._secret_key,
+                _names.HEADER_METERING: body.decode("ascii"),
+                _names.HEADER_METERING_SIGNATURE: _wire.hmac_base64url(body, self._secret_key),
+                _names.HEADER_METERING_TOKEN: self._secret_key,
             }
         ):
             return False
@@ -431,38 +464,37 @@ class StreamMeter:
         with self._lock:
             if self._done:
                 raise UsageError(
-                    Code.INVALID_METER_VALUE,
+                    ErrorCode.INVALID_METER_VALUE,
                     "add was called after the stream meter ended; this request's usage has "
                     "already been reported",
                 )
             if not isinstance(usage, Usage):
-                raise UsageError(Code.INVALID_METER_KEY, "add takes a Usage value")
-            if usage.units_consumed is not None:
-                _validate_units(usage.units_consumed)
+                raise UsageError(ErrorCode.INVALID_METER_KEY, "add takes a Usage value")
             if not usage._units_only():
                 measurement = _validate_measurement(usage)
                 dims = _dims_of(measurement)
                 if self._dims is not None and self._dims != dims:
                     raise UsageError(
-                        Code.INVALID_METER_VALUE,
+                        ErrorCode.INVALID_METER_VALUE,
                         "every measurement on one request carries the same dims",
                     )
-                meter = measurement["meter"]
+                meter = measurement[_METER]
                 if meter not in self._totals and len(self._totals) >= _MAX_MEASUREMENTS:
                     raise UsageError(
-                        Code.INVALID_METER_VALUE,
+                        ErrorCode.INVALID_METER_VALUE,
                         f"one request may report at most {_MAX_MEASUREMENTS} meters",
                     )
                 totals = self._totals.get(meter, {})
-                added = sum(measurement["values"].values())
+                added = sum(measurement[_VALUES].values())
                 if sum(totals.values()) + added > _MAX_SAFE_INTEGER:
                     raise UsageError(
-                        Code.INVALID_METER_VALUE, f"the running total of {meter!r} exceeds 2^53-1"
+                        ErrorCode.INVALID_METER_VALUE,
+                        f"the running total of {meter!r} exceeds 2^53-1",
                     )
                 units = _sum_units(self._units, usage.units_consumed)
                 self._dims = dims
                 self._totals[meter] = totals
-                for measure, value in measurement["values"].items():
+                for measure, value in measurement[_VALUES].items():
                     totals[measure] = totals.get(measure, 0) + value
                 self._units = units
             elif usage.units_consumed is not None:

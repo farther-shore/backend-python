@@ -11,7 +11,7 @@ import pytest
 import reference_apps
 import servers
 from conftest import CALLER
-from farthershore_backend import Context, EventType, Usage
+from farthershore_backend import CallerContext, ErrorCode, Usage, WebhookEventType
 from farthershore_backend.testing import FakePlatform, member, service
 
 BODY = b'{"q":1}'
@@ -43,10 +43,10 @@ def test_flask_test_client() -> None:
     assert platform.header_usage(response.headers) == {"calls": {"calls": 1}}
 
     assert client.post("/v1/echo", data=BODY, headers=JSON).get_json() == {
-        "error": "missing_signature"
+        "error": ErrorCode.MISSING_SIGNATURE
     }
     denied = client.post("/v1/admin", headers=signed(platform, "POST", "/v1/admin"))
-    assert (denied.status_code, denied.get_json()) == (403, {"error": "permission_denied"})
+    assert (denied.status_code, denied.get_json()) == (403, {"error": ErrorCode.PERMISSION_DENIED})
     assert denied.content_type == "application/json; charset=utf-8"
     missing = client.get("/v1/nowhere", headers=signed(platform, "GET", "/v1/nowhere"))
     assert missing.status_code == 404
@@ -92,10 +92,10 @@ def test_fastapi_test_client() -> None:
         assert response.json()["org"] == "org-1"
         assert platform.header_usage(response.headers) == {"calls": {"calls": 1}}
         assert client.post("/v1/echo", content=BODY, headers=JSON).json() == {
-            "error": "missing_signature"
+            "error": ErrorCode.MISSING_SIGNATURE
         }
         denied = client.post("/v1/admin", headers=signed(platform, "POST", "/v1/admin"))
-        assert (denied.status_code, denied.json()) == (403, {"error": "permission_denied"})
+        assert (denied.status_code, denied.json()) == (403, {"error": ErrorCode.PERMISSION_DENIED})
         invalid = client.post(
             "/v1/echo", content=b"[1]", headers=signed(platform, "POST", "/v1/echo", b"[1]")
         )
@@ -110,7 +110,7 @@ def test_fastapi_dependencies() -> None:
         Caller,
         FartherShoreMiddleware,
         Verified,
-        require_principal,
+        requires,
     )
 
     platform = FakePlatform()
@@ -118,28 +118,28 @@ def test_fastapi_dependencies() -> None:
     app.add_middleware(FartherShoreMiddleware, client=platform.client())
 
     @app.get("/anyone")
-    def anyone(fs: Verified) -> dict[str, Any]:
-        return {"caller": fs.principal is not None}
+    def anyone(ctx: Verified) -> dict[str, Any]:
+        return {"caller": ctx.principal is not None}
 
     @app.get("/caller")
-    def caller(fs: Caller) -> dict[str, Any]:
-        return {"member": fs.principal.subject.member_id}
+    def with_caller(caller: Caller) -> dict[str, Any]:
+        return {"member": caller.principal.subject.member_id}
 
     @app.get("/writer")
     def writer(
-        fs: Annotated[Context, Depends(require_principal("widgets:write"))],
+        caller: Annotated[CallerContext, Depends(requires("widgets:write"))],
     ) -> dict[str, Any]:
-        fs.report(Usage("widgets", {"widgets": 1}))
+        caller.report(Usage(meter="widgets", values={"widgets": 1}))
         return {"ok": True}
 
     open_app = FastAPI()
 
     @open_app.get("/caller")
-    def unprotected(fs: Caller) -> dict[str, Any]:
+    def unprotected(caller: Caller) -> dict[str, Any]:
         return {}
 
     @open_app.get("/anyone")
-    def unprotected_too(fs: Verified) -> dict[str, Any]:
+    def unprotected_too(ctx: Verified) -> dict[str, Any]:
         return {}
 
     with TestClient(app) as client:
@@ -147,12 +147,15 @@ def test_fastapi_dependencies() -> None:
             "caller": False
         }
         refused = client.get("/caller", headers=platform.sign("GET", "/caller"))
-        assert (refused.status_code, refused.json()) == (401, {"error": "principal_required"})
+        assert (refused.status_code, refused.json()) == (
+            401,
+            {"error": ErrorCode.PRINCIPAL_REQUIRED},
+        )
         assert client.get("/caller", headers=signed(platform, "GET", "/caller")).json() == {
             "member": "user-1"
         }
         denied = client.get("/writer", headers=signed(platform, "GET", "/writer"))
-        assert denied.json() == {"error": "permission_denied"}
+        assert denied.json() == {"error": ErrorCode.PERMISSION_DENIED}
         writer_headers = platform.sign(
             "GET", "/writer", caller=service("org-1", "sa_1", "key_1", "widgets:*")
         )
@@ -199,14 +202,14 @@ def test_django_test_client(django_platform: FakePlatform) -> None:
     }
     assert platform.header_usage(response.headers) == {"calls": {"calls": 1}}
     refused = client.post("/v1/echo", data=BODY, content_type="application/json")
-    assert (refused.status_code, refused.json()) == (401, {"error": "missing_signature"})
+    assert (refused.status_code, refused.json()) == (401, {"error": ErrorCode.MISSING_SIGNATURE})
     denied = client.post(
         "/v1/admin",
         data=b"",
         content_type="application/json",
         headers=django_headers(signed(platform, "POST", "/v1/admin")),
     )
-    assert (denied.status_code, denied.json()) == (403, {"error": "permission_denied"})
+    assert (denied.status_code, denied.json()) == (403, {"error": ErrorCode.PERMISSION_DENIED})
     assert denied["Content-Type"] == "application/json; charset=utf-8"
 
 
@@ -227,7 +230,7 @@ def test_django_async_client(django_platform: FakePlatform) -> None:
         assert response.json()["platformHeaders"] == []
         assert platform.header_usage(response.headers) == {"calls": {"calls": 1}}
         refused = await client.post("/v1/echo", data=BODY, content_type="application/json")
-        assert refused.json() == {"error": "missing_signature"}
+        assert refused.json() == {"error": ErrorCode.MISSING_SIGNATURE}
 
     asyncio.run(main())
 
@@ -238,11 +241,11 @@ def test_django_webhooks_and_streaming(django_platform: FakePlatform) -> None:
 
     platform = django_platform
     received: list[str] = []
-    settings.FARTHERSHORE_CLIENT.on(EventType.SUBSCRIPTION_CREATED)(
+    settings.FARTHERSHORE_CLIENT.on(WebhookEventType.SUBSCRIPTION_CREATED)(
         lambda event: received.append(event.id)
     )
     client = Client()
-    delivery = platform.sign_webhook("subscription.created", {})
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
     response = client.post(
         "/_fs/webhooks",
         data=delivery.body,
@@ -254,7 +257,7 @@ def test_django_webhooks_and_streaming(django_platform: FakePlatform) -> None:
     wrong = client.get("/_fs/webhooks")
     assert (wrong.status_code, wrong.json(), wrong["Allow"]) == (
         405,
-        {"error": "method_not_allowed"},
+        {"error": ErrorCode.METHOD_NOT_ALLOWED},
         "POST",
     )
 
@@ -281,7 +284,7 @@ def test_django_settles_a_stream_that_ends_without_being_closed(
         meter = request.farthershore.meter_stream()
 
         def parts() -> Any:
-            meter.add(Usage("tokens", {"output_tokens": 3}))
+            meter.add(Usage(meter="tokens", values={"output_tokens": 3}))
             yield b"a"
 
         return StreamingHttpResponse(parts())
@@ -379,7 +382,7 @@ def test_an_encoded_path_is_verified_as_sent_where_the_server_provides_it(
         status, body = get(running.url, slashed, signed(platform, "POST", slashed, BODY))
         assert (status == 200) is exact, body
         if not exact:
-            assert body == {"error": "bad_signature"}
+            assert body == {"error": ErrorCode.BAD_SIGNATURE}
     finally:
         running.close()
         fs.close()

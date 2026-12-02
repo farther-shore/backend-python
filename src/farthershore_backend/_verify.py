@@ -7,19 +7,20 @@ from dataclasses import dataclass, field
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from . import _wire
+from . import _names, _wire
 from ._claims import SignedContext, decode_context
-from ._errors import Code, FartherShoreError
+from ._errors import FartherShoreError
 from ._nonce import RefreshLimiter
 from ._platform import Config, Environment, WouldBlock
 from ._usage import ResponseHeaders
+from ._vocabulary import EnvironmentKind, ErrorCode
 
 _INTEGER = re.compile(r"[+-]?[0-9]{1,19}")
 _INT64_MAX = 2**63 - 1
 
 
 @dataclass(frozen=True)
-class Request:
+class IncomingRequest:
     """One inbound HTTP request to verify.
 
     The middleware fills it in. Build one yourself only when integrating a
@@ -66,7 +67,7 @@ class Checked:
     signed: SignedContext | None
 
 
-def _refuse(code: Code, message: str) -> FartherShoreError:
+def _refuse(code: ErrorCode, message: str) -> FartherShoreError:
     return FartherShoreError(code, message)
 
 
@@ -76,27 +77,27 @@ def _check_timestamp(timestamp: int, now: float, config: Config) -> None:
         return
     if delta <= config.replay_window_seconds + config.clock_skew_seconds:
         raise _refuse(
-            Code.CLOCK_SKEW,
+            ErrorCode.CLOCK_SKEW,
             "x-fs-timestamp is outside the replay window but within clock-skew tolerance",
         )
-    raise _refuse(Code.EXPIRED_SIGNATURE, "x-fs-timestamp is outside the replay window")
+    raise _refuse(ErrorCode.EXPIRED_SIGNATURE, "x-fs-timestamp is outside the replay window")
 
 
 def check_age(timestamp: int, now: float) -> None:
     """Refuse a timestamp no configuration could accept, before any is loaded."""
     limit = _wire.REPLAY_WINDOW_SECONDS + _wire.CLOCK_SKEW_SECONDS
     if abs(int(now) - timestamp) > limit:
-        raise _refuse(Code.EXPIRED_SIGNATURE, "x-fs-timestamp is outside the replay window")
+        raise _refuse(ErrorCode.EXPIRED_SIGNATURE, "x-fs-timestamp is outside the replay window")
 
 
-def _body_hash(request: Request) -> str:
+def _body_hash(request: IncomingRequest) -> str:
     if request.body_exempt:
         return _wire.STREAMING_BODY_HASH
     if not request.body:
         return _wire.EMPTY_BODY_SHA256
     if len(request.body) > _wire.MAX_BODY_BYTES:
         raise _refuse(
-            Code.BODY_TOO_LARGE, f"request body exceeds the {_wire.MAX_BODY_BYTES}-byte limit"
+            ErrorCode.BODY_TOO_LARGE, f"request body exceeds the {_wire.MAX_BODY_BYTES}-byte limit"
         )
     return _wire.hash_body(request.body)
 
@@ -120,17 +121,17 @@ class Headers:
 
 def read_headers(headers: Mapping[str, str]) -> Headers:
     """Read the platform headers of a request, refusing a missing or malformed one."""
-    signature = headers.get(_wire.HEADER_SIGNATURE)
+    signature = headers.get(_names.HEADER_SIGNATURE)
     if not signature:
-        raise _refuse(Code.MISSING_SIGNATURE, "request is missing the x-fs-signature header")
-    kid = headers.get(_wire.HEADER_KEY_ID)
-    request_id = headers.get(_wire.HEADER_REQUEST_ID)
-    timestamp_raw = headers.get(_wire.HEADER_TIMESTAMP)
-    business_id = headers.get(_wire.HEADER_BUSINESS_ID)
-    backend_id = headers.get(_wire.HEADER_BACKEND_ID)
-    environment = headers.get(_wire.HEADER_ENVIRONMENT_ID)
-    policy_version = headers.get(_wire.HEADER_POLICY_VERSION)
-    signed_body_hash = headers.get(_wire.HEADER_BODY_HASH)
+        raise _refuse(ErrorCode.MISSING_SIGNATURE, "request is missing the x-fs-signature header")
+    kid = headers.get(_names.HEADER_KEY_ID)
+    request_id = headers.get(_names.HEADER_REQUEST_ID)
+    timestamp_raw = headers.get(_names.HEADER_TIMESTAMP)
+    business_id = headers.get(_names.HEADER_BUSINESS_ID)
+    backend_id = headers.get(_names.HEADER_BACKEND_ID)
+    environment = headers.get(_names.HEADER_ENVIRONMENT_ID)
+    policy_version = headers.get(_names.HEADER_POLICY_VERSION)
+    signed_body_hash = headers.get(_names.HEADER_BODY_HASH)
     if (
         not kid
         or not request_id
@@ -142,10 +143,10 @@ def read_headers(headers: Mapping[str, str]) -> Headers:
         or not signed_body_hash
     ):
         raise _refuse(
-            Code.MALFORMED_SIGNATURE, "request is missing one or more required x-fs-* headers"
+            ErrorCode.MALFORMED_SIGNATURE, "request is missing one or more required x-fs-* headers"
         )
     if not _INTEGER.fullmatch(timestamp_raw) or abs(int(timestamp_raw)) > _INT64_MAX:
-        raise _refuse(Code.MALFORMED_SIGNATURE, "x-fs-timestamp is not an integer")
+        raise _refuse(ErrorCode.MALFORMED_SIGNATURE, "x-fs-timestamp is not an integer")
     return Headers(
         signature=signature,
         kid=kid,
@@ -154,29 +155,28 @@ def read_headers(headers: Mapping[str, str]) -> Headers:
         business_id=business_id,
         backend_id=backend_id,
         environment=environment,
-        route_id=headers.get(_wire.HEADER_ROUTE_ID) or "",
+        route_id=headers.get(_names.HEADER_ROUTE_ID) or "",
         policy_version=policy_version,
         body_hash=signed_body_hash,
-        context=headers.get(_wire.HEADER_CONTEXT) or "",
+        context=headers.get(_names.HEADER_CONTEXT) or "",
     )
 
 
-def _check_claims(signed: Headers, request: Request, config: Config, now: float) -> None:
+def _check_claims(signed: Headers, request: IncomingRequest, config: Config, now: float) -> None:
     """Check what the headers claim against this request and this backend."""
     _check_timestamp(signed.timestamp, now, config)
     if signed.body_hash != _body_hash(request):
         raise _refuse(
-            Code.BODY_HASH_MISMATCH, "recomputed body hash does not match the signed x-fs-body-hash"
+            ErrorCode.BODY_HASH_MISMATCH,
+            "recomputed body hash does not match the signed x-fs-body-hash",
         )
     if config.business_id and signed.business_id != config.business_id:
         raise _refuse(
-            Code.ROUTE_MISMATCH, "signed business-id does not match this backend's business"
+            ErrorCode.ROUTE_MISMATCH, "signed business-id does not match this backend's business"
         )
-    if config.backend_ids and signed.backend_id not in config.backend_ids:
-        raise _refuse(Code.ROUTE_MISMATCH, "signed backend-id is not one this deployment serves")
 
 
-def _check_signature(signed: Headers, request: Request, key: Ed25519PublicKey) -> None:
+def _check_signature(signed: Headers, request: IncomingRequest, key: Ed25519PublicKey) -> None:
     canonical = _wire.canonical_string(
         method=request.method,
         path=request.path,
@@ -195,10 +195,10 @@ def _check_signature(signed: Headers, request: Request, key: Ed25519PublicKey) -
         valid = _wire.verify(canonical, signed.signature, key)
     except ValueError:
         raise _refuse(
-            Code.MALFORMED_SIGNATURE, "x-fs-signature could not be decoded or verified"
+            ErrorCode.MALFORMED_SIGNATURE, "x-fs-signature could not be decoded or verified"
         ) from None
     if not valid:
-        raise _refuse(Code.BAD_SIGNATURE, "Ed25519 signature verification failed")
+        raise _refuse(ErrorCode.BAD_SIGNATURE, "Ed25519 signature verification failed")
 
 
 def _check_context(signed: Headers, config: Config) -> SignedContext | None:
@@ -209,26 +209,31 @@ def _check_context(signed: Headers, config: Config) -> SignedContext | None:
         context = decode_context(signed.context)
         if context is None:
             raise _refuse(
-                Code.CONTEXT_UNVERIFIED, "x-fs-context payload could not be parsed as a cv=2 claim"
+                ErrorCode.CONTEXT_UNVERIFIED,
+                "x-fs-context payload could not be parsed as a cv=2 claim",
             )
         if context.business_id != signed.business_id:
             raise _refuse(
-                Code.CONTEXT_UNVERIFIED,
+                ErrorCode.CONTEXT_UNVERIFIED,
                 "x-fs-context was minted for a different business than the signed request",
             )
         if not context._environment_matches(environment_id):
             raise _refuse(
-                Code.ENVIRONMENT_MISMATCH,
+                ErrorCode.ENVIRONMENT_MISMATCH,
                 "the signed context disagrees with the signed environment header",
             )
     if not config.accepts.allows(environment_id):
         raise _refuse(
-            Code.ENVIRONMENT_MISMATCH,
-            "the request is for production, which this secret key does not serve"
-            if environment_id is None
-            else "the request is for an environment this secret key does not serve",
+            ErrorCode.ENVIRONMENT_MISMATCH,
+            _not_served(environment_id),
         )
     return context
+
+
+def _not_served(environment_id: str | None) -> str:
+    if environment_id is None:
+        return "the request is for production, which this secret key does not serve"
+    return "the request is for an environment this secret key does not serve"
 
 
 class _Refresher:
@@ -262,7 +267,7 @@ class _Refresher:
 
 
 def check(
-    request: Request,
+    request: IncomingRequest,
     signed: Headers,
     *,
     config: Config,
@@ -285,21 +290,23 @@ def check(
     _check_signature(signed, request, key_for(signed.kid))
     context = _check_context(signed, config)
 
-    # The environment and route checks share one configuration refresh.
+    # The backend, environment and route checks share one configuration refresh.
     refresh_once = _Refresher(refresh, limiter, logger, blocking)
+    _check_backend(signed.backend_id, config, refresh_once)
     environment_id = signed.environment or None
     label = config.environment(environment_id)
     if label is None:
-        fresh = refresh_once(f"environment:{environment_id or 'production'}")
-        label = fresh.environment(environment_id) if fresh is not None else None
+        fresh = refresh_once(f"environment:{environment_id or EnvironmentKind.PRODUCTION.value}")
+        if fresh is not None:
+            label = fresh.environment(environment_id)
         if label is None:
             raise _refuse(
-                Code.ENVIRONMENT_UNKNOWN,
+                ErrorCode.ENVIRONMENT_UNKNOWN,
                 "the signed environment is unknown after bootstrap refresh",
             )
     if not config.serves(label):
         raise _refuse(
-            Code.ENVIRONMENT_MISMATCH,
+            ErrorCode.ENVIRONMENT_MISMATCH,
             "this backend is not set up to serve the request's environment",
         )
     _check_route(signed.route_id, signed.policy_version, config, refresh_once, age_seconds, logger)
@@ -315,6 +322,27 @@ def check(
         environment=label,
         signed=context,
     )
+
+
+def _check_backend(
+    backend_id: str,
+    config: Config,
+    refresh_once: Callable[[str], Config | None],
+) -> None:
+    """Refuse a backend this deployment does not serve.
+
+    A backend added while this process runs (a new preview deployment bound
+    to the same origin, say) reaches the gateway before this process next
+    refreshes its configuration, so an unknown backend triggers one
+    rate-limited refresh before the request is refused. It runs only after
+    the signature verifies and before the request id is consumed.
+    """
+    if not config.backend_ids or backend_id in config.backend_ids:
+        return
+    fresh = refresh_once(f"backend:{backend_id}")
+    if fresh is not None and backend_id in fresh.backend_ids:
+        return
+    raise _refuse(ErrorCode.ROUTE_MISMATCH, "signed backend-id is not one this deployment serves")
 
 
 def _check_route(
@@ -337,22 +365,28 @@ def _check_route(
     stale = bool(policy_version) and policy_version != config.policy_version
     if route_id in known and not stale:
         return
-    fresh = refresh_once(f"policy:{policy_version}" if route_id in known else f"route:{route_id}")
+    limiter_key = f"route:{route_id}"
+    if route_id in known:
+        limiter_key = f"policy:{policy_version}"
+    fresh = refresh_once(limiter_key)
     if fresh is not None:
         known = fresh.route_ids
     if route_id in known:
         return
     age = age_seconds()
+    shown_age = "<unknown>"
+    if age is not None:
+        shown_age = f"{round(age)}s"
     logger.warning(
         "signed route-id %r is not served by this backend (signed policyVersion=%s, "
         "cached policyVersion=%s, bootstrap age=%s)",
         route_id,
         policy_version or "<none>",
         config.policy_version or "<unknown>",
-        "<unknown>" if age is None else f"{round(age)}s",
+        shown_age,
     )
     raise FartherShoreError(
-        Code.ROUTE_UNKNOWN,
+        ErrorCode.ROUTE_UNKNOWN,
         f"signed route-id {route_id!r} is not served by this backend",
         details={"routeId": route_id},
     )

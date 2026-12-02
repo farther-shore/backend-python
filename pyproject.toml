@@ -100,6 +100,7 @@ ignore = [
   "D105", # special methods are documented by the protocol they implement
   "D107", # arguments are documented on the class
   "N818", # FartherShoreError is the name every SDK uses
+  "SIM108", # it suggests the conditional expression, which the SDKs never use
 ]
 
 [tool.ruff.lint.pydocstyle]

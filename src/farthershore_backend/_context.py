@@ -1,3 +1,5 @@
+"""The verified request a handler receives."""
+
 from __future__ import annotations
 
 import asyncio
@@ -16,7 +18,7 @@ class Context:
     It says who the caller is and reports what the request used. The
     middleware attaches one to every request it lets through. It can be
     handed to a thread or task that outlives the handler, to report usage for
-    work finished later.
+    work finished later. Its attributes are read-only.
 
     Attributes:
         environment: The environment the request was made in.
@@ -29,7 +31,9 @@ class Context:
         signed_at: When the gateway signed the request.
         body_hash: The SHA-256 of the request body, as signed.
         principal: The verified caller, or ``None`` when the request carried
-            none. :func:`require_principal` refuses such a request.
+            none. :func:`require_principal` refuses such a request and
+            returns a :class:`CallerContext`, whose principal is never
+            ``None``.
         permissions: The caller's permissions. ``None`` means the request
             carried no permission set, which holds no permission. Check them
             with :func:`has_permission` and :func:`require_permission`.
@@ -40,25 +44,22 @@ class Context:
     """
 
     __slots__ = (
+        "_backend_id",
+        "_body_hash",
+        "_business_id",
+        "_environment",
         "_meter",
         "_meter_lock",
         "_on_stream_warning",
+        "_policy_version",
+        "_principal",
         "_reporter",
+        "_request_id",
+        "_route_id",
         "_settle",
+        "_signed_at",
+        "_signed_context",
         "_stream_warning",
-        "backend_id",
-        "body_hash",
-        "business_id",
-        "environment",
-        "permissions",
-        "policy_version",
-        "principal",
-        "request_id",
-        "roles",
-        "route_id",
-        "signed_at",
-        "signed_context",
-        "unassigned_product_permissions",
     )
 
     def __init__(
@@ -79,27 +80,93 @@ class Context:
         stream_warning: str | None = None,
         on_stream_warning: Callable[[str], None] | None = None,
     ) -> None:
-        self.environment = environment
-        self.request_id = request_id
-        self.business_id = business_id
-        self.backend_id = backend_id
-        self.route_id = route_id
-        self.policy_version = policy_version
-        self.signed_at = signed_at
-        self.body_hash = body_hash
-        self.principal = principal
-        self.signed_context = signed_context
-        self.permissions = signed_context.permissions if signed_context else None
-        self.unassigned_product_permissions = (
-            signed_context.unassigned_product_permissions if signed_context else None
-        )
-        self.roles = signed_context.roles if signed_context else None
+        self._environment = environment
+        self._request_id = request_id
+        self._business_id = business_id
+        self._backend_id = backend_id
+        self._route_id = route_id
+        self._policy_version = policy_version
+        self._signed_at = signed_at
+        self._body_hash = body_hash
+        self._principal = principal
+        self._signed_context = signed_context
         self._reporter = reporter
         self._settle = settle
         self._stream_warning = stream_warning
         self._on_stream_warning = on_stream_warning
         self._meter_lock = threading.Lock()
         self._meter: StreamMeter | None = None
+
+    @property
+    def environment(self) -> Environment:
+        """The environment the request was made in."""
+        return self._environment
+
+    @property
+    def request_id(self) -> str:
+        """Identifies this request across the platform."""
+        return self._request_id
+
+    @property
+    def business_id(self) -> str:
+        """The business the request is for."""
+        return self._business_id
+
+    @property
+    def backend_id(self) -> str:
+        """The backend the gateway routed to."""
+        return self._backend_id
+
+    @property
+    def route_id(self) -> str:
+        """The id of the route the gateway matched."""
+        return self._route_id
+
+    @property
+    def policy_version(self) -> str:
+        """The version of the business's rules the gateway applied."""
+        return self._policy_version
+
+    @property
+    def signed_at(self) -> datetime:
+        """When the gateway signed the request."""
+        return self._signed_at
+
+    @property
+    def body_hash(self) -> str:
+        """The SHA-256 of the request body, as signed."""
+        return self._body_hash
+
+    @property
+    def principal(self) -> Principal | None:
+        """The verified caller, or ``None`` when the request carried none."""
+        return self._principal
+
+    @property
+    def signed_context(self) -> SignedContext | None:
+        """The claims ``principal`` was derived from."""
+        return self._signed_context
+
+    @property
+    def permissions(self) -> tuple[str, ...] | None:
+        """The caller's permissions. ``None`` holds no permission."""
+        if self._signed_context is None:
+            return None
+        return self._signed_context.permissions
+
+    @property
+    def unassigned_product_permissions(self) -> tuple[str, ...] | None:
+        """The permissions the business allows by default for this request."""
+        if self._signed_context is None:
+            return None
+        return self._signed_context.unassigned_product_permissions
+
+    @property
+    def roles(self) -> tuple[str, ...] | None:
+        """The caller's role keys, for display and audit."""
+        if self._signed_context is None:
+            return None
+        return self._signed_context.roles
 
     def __repr__(self) -> str:
         return f"<farthershore_backend.Context request_id={self.request_id!r}>"
@@ -180,3 +247,26 @@ class Context:
                 "the request failed before its response started, so the usage it "
                 "reported is not recorded"
             )
+
+
+class CallerContext(Context):
+    """A verified request that carries a caller.
+
+    :func:`require_principal` returns one, and the FastAPI ``Caller``
+    dependency resolves to one. It is a :class:`Context` whose
+    ``principal`` and ``signed_context`` are never ``None``.
+    """
+
+    __slots__ = ()
+
+    @property
+    def principal(self) -> Principal:
+        """The verified caller."""
+        assert self._principal is not None
+        return self._principal
+
+    @property
+    def signed_context(self) -> SignedContext:
+        """The claims ``principal`` was derived from."""
+        assert self._signed_context is not None
+        return self._signed_context

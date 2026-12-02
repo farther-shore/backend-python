@@ -7,17 +7,19 @@ Add the middleware first in ``MIDDLEWARE``::
         ...
     ]
 
+and set ``FARTHERSHORE_CLIENT`` in settings to the
+:class:`~farthershore_backend.Client` it verifies with::
+
+    FARTHERSHORE_CLIENT = Client()
+
 It verifies every request and sets ``request.farthershore``::
 
-    from farthershore_backend.django import require_principal
+    from farthershore_backend import require_principal
+    from farthershore_backend.django import get_context
 
     def create_widget(request):
-        fs = require_principal(request, permission="widgets:write")
+        caller = require_principal(get_context(request), permission="widgets:write")
         ...
-
-The client is ``Client()``, which reads ``FS_SECRET_KEY``. To configure it,
-set ``FARTHERSHORE_CLIENT`` in settings to a
-:class:`~farthershore_backend.Client`.
 """
 
 from __future__ import annotations
@@ -33,34 +35,35 @@ from django.http.response import HttpResponseBase
 from . import (
     MAX_BODY_BYTES,
     Client,
+    ConfigurationError,
     Context,
     FartherShoreError,
-    Request,
+    IncomingRequest,
     adapter,
     body_hash_exempt,
     wsgi,
 )
-from . import require_principal as _require_principal
 
-__all__ = ["FartherShoreMiddleware", "get_context", "require_principal"]
+__all__ = ["CLIENT_SETTING", "FartherShoreMiddleware", "get_context"]
 
-_ATTRIBUTE = "farthershore"
+CLIENT_SETTING = "FARTHERSHORE_CLIENT"
+"""The Django setting that holds the :class:`~farthershore_backend.Client` to verify with."""
+
+_ATTRIBUTE = adapter.CONTEXT_KEY
+_GET = "GET"
+_POST = "POST"
 
 
 def get_context(request: HttpRequest) -> Context | None:
-    """Return the verified request the middleware attached, or ``None``."""
-    context = getattr(request, _ATTRIBUTE, None)
-    return context if isinstance(context, Context) else None
+    """Return the verified request the middleware attached, or ``None``.
 
-
-def require_principal(request: HttpRequest, *, permission: str | None = None) -> Context:
-    """Return the verified request, requiring a caller.
-
-    Raises:
-        FartherShoreError: The request has no caller, or the caller lacks
-            ``permission``. The middleware answers it with the right status.
+    Pass it to :func:`farthershore_backend.require_principal` to require a
+    caller.
     """
-    return _require_principal(get_context(request), permission=permission)
+    context = getattr(request, _ATTRIBUTE, None)
+    if isinstance(context, Context):
+        return context
+    return None
 
 
 def _json(status: int, body: bytes, headers: dict[str, str] | None = None) -> HttpResponse:
@@ -75,7 +78,9 @@ def _refuse(error: FartherShoreError) -> HttpResponse:
 
 def _text(value: bytes | str) -> str:
     # Django's test client puts text where an ASGI server puts bytes.
-    return value if isinstance(value, str) else value.decode("utf-8", "surrogateescape")
+    if isinstance(value, str):
+        return value
+    return value.decode("utf-8", "surrogateescape")
 
 
 def _describe(request: HttpRequest) -> tuple[str, str, dict[str, str]]:
@@ -151,6 +156,10 @@ class FartherShoreMiddleware:
 
     It works under WSGI and ASGI. List it before any middleware that reads
     the request.
+
+    Raises:
+        ConfigurationError: ``FARTHERSHORE_CLIENT`` is not set to a
+            :class:`~farthershore_backend.Client`.
     """
 
     sync_capable = True
@@ -158,8 +167,13 @@ class FartherShoreMiddleware:
 
     def __init__(self, get_response: Callable[[HttpRequest], Any]) -> None:
         self.get_response = get_response
-        configured = getattr(settings, "FARTHERSHORE_CLIENT", None)
-        self.client: Client = configured if configured is not None else Client()
+        configured = getattr(settings, CLIENT_SETTING, None)
+        if not isinstance(configured, Client):
+            raise ConfigurationError(
+                f"set {CLIENT_SETTING} in settings to the farthershore_backend.Client "
+                "the middleware verifies with"
+            )
+        self.client: Client = configured
         self._is_async = iscoroutinefunction(get_response)
         if self._is_async:
             markcoroutinefunction(self)
@@ -224,11 +238,11 @@ class FartherShoreMiddleware:
         exception: Exception,
     ) -> HttpResponse | None:
         """Answer a :class:`~farthershore_backend.FartherShoreError` raised by a view."""
-        if isinstance(exception, FartherShoreError):
+        if isinstance(exception, FartherShoreError) and adapter.answers(exception):
             return _refuse(exception)
         return None
 
-    def _prepare(self, request: HttpRequest) -> Request | HttpResponse | None:
+    def _prepare(self, request: HttpRequest) -> IncomingRequest | HttpResponse | None:
         """Describe the request for verification. ``None`` means the webhook path."""
         path, query, headers = _describe(request)
         if path == adapter.WEBHOOK_PATH:
@@ -237,15 +251,15 @@ class FartherShoreMiddleware:
         exempt = False
         # An unsigned request is refused before any of its body is read.
         if headers.get(adapter.SIGNATURE_HEADER):
-            if body_hash_exempt(headers.get("content-type")):
+            if body_hash_exempt(headers.get(adapter.CONTENT_TYPE_HEADER)):
                 exempt = True
             else:
-                declared = adapter.declared_length(headers.get("content-length"))
+                declared = adapter.declared_length(headers.get(adapter.CONTENT_LENGTH_HEADER))
                 if declared is not None and declared > MAX_BODY_BYTES:
                     return _refuse(adapter.too_large())
                 body = request.body
-        return Request(
-            method=request.method or "GET",
+        return IncomingRequest(
+            method=request.method or _GET,
             path=path,
             raw_query=query,
             headers=headers,
@@ -256,7 +270,7 @@ class FartherShoreMiddleware:
 
     @staticmethod
     def _refuse_unread(
-        request: HttpRequest, prepared: Request, error: FartherShoreError
+        request: HttpRequest, prepared: IncomingRequest, error: FartherShoreError
     ) -> HttpResponse:
         # Under WSGI, a small body left unread can reset the connection
         # before the caller reads the refusal.
@@ -270,13 +284,15 @@ class FartherShoreMiddleware:
         setattr(request, _ATTRIBUTE, context)
 
     @staticmethod
-    def _finish(response: Any, context: Context, prepared: Request) -> Any:
+    def _finish(response: Any, context: Context, prepared: IncomingRequest) -> Any:
         state = prepared.response
         assert isinstance(state, adapter.ResponseState)
         if getattr(response, "streaming", False):
             parts = response.streaming_content
-            stream = _AsyncStream if response.is_async else _SyncStream
-            response.streaming_content = stream(parts, context)
+            if response.is_async:
+                response.streaming_content = _AsyncStream(parts, context)
+            else:
+                response.streaming_content = _SyncStream(parts, context)
         else:
             context.finish()
         for name, value in state.start().items():
@@ -284,11 +300,11 @@ class FartherShoreMiddleware:
         return response
 
     def _webhook_body(self, request: HttpRequest) -> bytes | HttpResponse:
-        if request.method != "POST":
+        if request.method != _POST:
             return b""
-        declared = adapter.declared_length(_describe(request)[2].get("content-length"))
+        declared = adapter.declared_length(_describe(request)[2].get(adapter.CONTENT_LENGTH_HEADER))
         if declared is not None and declared > adapter.WEBHOOK_MAX_BODY_BYTES:
-            return _json(413, adapter.json_body({"error": "payload_too_large"}))
+            return _json(*adapter.payload_too_large())
         return request.body
 
     def _webhook_response(

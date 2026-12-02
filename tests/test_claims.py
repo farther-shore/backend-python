@@ -119,6 +119,8 @@ def test_service_account() -> None:
         {"businessId": " "},
         {"subjectKind": "robot"},
         {"subjectKind": ...},
+        {"subjectKind": ["member"]},
+        {"subjectKind": {"kind": "member"}},
         {"permissions": "reports:read"},
         {"permissions": [""]},
         {"permissions": [7]},

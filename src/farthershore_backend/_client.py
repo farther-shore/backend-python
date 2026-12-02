@@ -1,3 +1,5 @@
+"""The client: one per backend, shared by every request."""
+
 from __future__ import annotations
 
 import asyncio
@@ -10,49 +12,51 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
+from types import TracebackType
 from typing import Any
 
-from . import _verify, _wire
+from . import _names, _verify
 from ._claims import principal_from_context
-from ._context import Context
+from ._context import CallerContext, Context
 from ._delivery import PostStreamDelivery
 from ._environments import EnvironmentSelector
-from ._errors import Code, FartherShoreError
+from ._errors import FartherShoreError
 from ._handlers import WebhookHandlers
-from ._http import HTTPRequest, PooledTransport, Transport
+from ._http import HTTPClient, HTTPRequest, PooledTransport
 from ._nonce import AsyncNonceStore, MemoryNonceStore, NonceStore, RefreshLimiter
+from ._options import check_options
 from ._platform import (
     BOOTSTRAP_PATH,
-    SECRET_KEY_ENV,
     BootstrapClient,
     Config,
     JWKSClient,
     WouldBlock,
 )
 from ._routes import ReconcileResult, reconcile
-from ._status import HealthReport, ReplayMode, ReplayProtection
+from ._status import HealthReport, ReplayProtection
 from ._usage import (
     Measurement,
     Reporter,
     StreamMeter,
     dumps,
 )
-from ._verify import Checked, Request
+from ._verify import Checked, IncomingRequest
 from ._version import __version__
-from ._webhooks import (
-    Authorization,
-    Receiver,
-    WebhookResponse,
-    WebhookStore,
-)
+from ._vocabulary import SECRET_KEY_ENV, ErrorCode, ReplayMode
+from ._webhook_store import WebhookResponse, WebhookStore
+from ._webhooks import Authorization, Receiver
 
-API_URL_ENV = "FS_CORE_URL"
-_DEFAULT_API_URL = "https://core.farthershore.com"
+DEFAULT_API_URL = "https://core.farthershore.com"
 _HEALTH_PATH = "/v1/runtime/health"
 _DRIFT_PATH = "/v1/runtime/drift"
+_SDK_LANGUAGE = "python"
+# The health statuses a process reports.
+_READY = "ready"
+_STOPPING = "stopping"
 # Hashing a larger body takes long enough to be worth a worker thread.
 _INLINE_BODY_BYTES = 256 * 1024
 _HEALTH_TIMEOUT = 5.0
+_CLOSE_TIMEOUT = 30.0
 _NO_POST_STREAM = (
     "this route does not declare post-stream billing, so usage reported after the response "
     "starts is not recorded; add postStream: true to the route's metering"
@@ -62,16 +66,20 @@ _NO_POST_STREAM = (
 class Client(WebhookHandlers):
     """Verifies requests and reports usage for one backend.
 
-    Create one and share it: it is safe to use from many threads and tasks.
-    Creating a client makes no network call. It loads its configuration on
-    the first request; call :meth:`ready` at startup to load it eagerly and
-    fail fast.
+    Create one at startup and share it: it is safe to use from many threads
+    and tasks. Creating a client makes no network call. It loads its
+    configuration on the first request; call :meth:`ready` at startup to load
+    it eagerly and fail fast. Close it at shutdown, or use it as a context
+    manager (``with`` or ``async with``), so usage still being delivered is
+    not lost.
+
+    Every option is a keyword. Only the secret key may come from the
+    environment, and only when it is not passed.
 
     Args:
         secret_key: The backend's secret key. Defaults to the
             ``FS_SECRET_KEY`` environment variable.
-        api_url: The Farther Shore API base URL. Defaults to the
-            ``FS_CORE_URL`` environment variable, then the production API.
+        api_url: The Farther Shore API base URL.
         nonce_store: Where accepted request ids are remembered. The default
             is in memory, which protects a single process from replays. Use a
             shared store when running several replicas.
@@ -80,66 +88,114 @@ class Client(WebhookHandlers):
         webhook_store: Where handled webhook deliveries are remembered, so a
             repeat is acknowledged without running its handler again. By
             default nothing is remembered and every delivery runs its handler.
-        environments: Serve only these :class:`Environments`. It can only
-            narrow what the secret key serves, which is the default.
+        environments: Serve only these environments, built with
+            :class:`EnvironmentSelector`. It can only narrow what the secret
+            key serves, which is the default.
         instance_id: Names this process in the health status it reports.
         logger: Where the client writes warnings. Defaults to the
             ``farthershore_backend`` logger.
-        transport: The function that makes HTTP calls to the Farther Shore
+        http_client: The function that makes HTTP calls to the Farther Shore
             API. Defaults to the standard library's client with keep-alive.
 
     Raises:
         FartherShoreError: ``missing_token`` when there is no secret key,
             ``invalid_token`` when it is not a backend secret key.
+        ConfigurationError: Another option cannot be honoured.
     """
 
     def __init__(
         self,
-        secret_key: str | None = None,
         *,
-        api_url: str | None = None,
+        secret_key: str | None = None,
+        api_url: str = DEFAULT_API_URL,
         nonce_store: NonceStore | AsyncNonceStore | None = None,
         webhook_secrets: Sequence[str] | None = None,
         webhook_store: WebhookStore | None = None,
         environments: Iterable[EnvironmentSelector] | None = None,
         instance_id: str | None = None,
         logger: logging.Logger | None = None,
-        transport: Transport | None = None,
-        _now: Callable[[], float] = time.time,
-        _sleep: Callable[[float], None] = time.sleep,
+        http_client: HTTPClient | None = None,
     ) -> None:
-        secret_key = secret_key or os.environ.get(SECRET_KEY_ENV, "")
-        if not secret_key:
-            raise FartherShoreError(Code.MISSING_TOKEN, f"{SECRET_KEY_ENV} is required")
-        if _wire.secret_key_kind(secret_key) is None:
-            raise FartherShoreError(
-                Code.INVALID_TOKEN, f"{SECRET_KEY_ENV} must start with fsrt_live_ or fsrt_test_"
-            )
-        self._secret_key = secret_key
-        self._api_url = (api_url or os.environ.get(API_URL_ENV) or _DEFAULT_API_URL).rstrip("/")
-        self._instance_id = instance_id
-        self._logger = logger or logging.getLogger("farthershore_backend")
-        self._owned_transport = PooledTransport() if transport is None else None
-        self._transport: Transport = transport or self._owned_transport  # type: ignore[assignment]
-        self._now = _now
-        self._sleep = _sleep
-        # Cache ages are measured on a clock that never steps backwards.
-        elapsed = time.monotonic if _now is time.time else _now
-        self._nonces: NonceStore | AsyncNonceStore = (
-            MemoryNonceStore(clock=elapsed) if nonce_store is None else nonce_store
+        self._setup(
+            secret_key=secret_key,
+            api_url=api_url,
+            nonce_store=nonce_store,
+            webhook_secrets=webhook_secrets,
+            webhook_store=webhook_store,
+            environments=environments,
+            instance_id=instance_id,
+            logger=logger,
+            http_client=http_client,
+            now=time.time,
+            sleep=time.sleep,
         )
+
+    @classmethod
+    def _with_clock(
+        cls, *, now: Callable[[], float], sleep: Callable[[float], None], **options: Any
+    ) -> Client:
+        """Build a client on a test clock. Not public API."""
+        client = cls.__new__(cls)
+        client._setup(now=now, sleep=sleep, **options)
+        return client
+
+    def _setup(
+        self,
+        *,
+        now: Callable[[], float],
+        sleep: Callable[[float], None],
+        secret_key: str | None = None,
+        api_url: str = DEFAULT_API_URL,
+        nonce_store: NonceStore | AsyncNonceStore | None = None,
+        webhook_secrets: Sequence[str] | None = None,
+        webhook_store: WebhookStore | None = None,
+        environments: Iterable[EnvironmentSelector] | None = None,
+        instance_id: str | None = None,
+        logger: logging.Logger | None = None,
+        http_client: HTTPClient | None = None,
+    ) -> None:
+        if secret_key is None:
+            secret_key = os.environ.get(SECRET_KEY_ENV, "")
+        check_options(
+            secret_key=secret_key,
+            api_url=api_url,
+            nonce_store=nonce_store,
+            instance_id=instance_id,
+            logger=logger,
+            http_client=http_client,
+        )
+        self._secret_key = secret_key
+        self._api_url = api_url.rstrip("/")
+        self._instance_id = instance_id
+        if logger is None:
+            logger = logging.getLogger(_names.LOGGER)
+        self._logger = logger
+        self._owned_http: PooledTransport | None = None
+        if http_client is None:
+            self._owned_http = PooledTransport()
+            http_client = self._owned_http
+        self._http: HTTPClient = http_client
+        self._now = now
+        self._sleep = sleep
+        # Cache ages are measured on a clock that never steps backwards.
+        elapsed = now
+        if now is time.time:
+            elapsed = time.monotonic
         self._shared_nonces = nonce_store is not None
+        if nonce_store is None:
+            nonce_store = MemoryNonceStore(clock=elapsed)
+        self._nonces: NonceStore | AsyncNonceStore = nonce_store
         self._async_nonces = inspect.iscoroutinefunction(self._nonces.check_and_remember)
         self._limiter = RefreshLimiter(clock=elapsed)
 
-        hello: dict[str, str] = {"sdkVersion": __version__, "sdkLanguage": "python"}
+        hello: dict[str, str] = {"sdkVersion": __version__, "sdkLanguage": _SDK_LANGUAGE}
         if instance_id:
             hello["instanceId"] = instance_id
         self._bootstrap = BootstrapClient(
             secret_key=secret_key,
             endpoint=self._api_url + BOOTSTRAP_PATH,
             request_body=dumps(hello),
-            transport=self._transport,
+            transport=self._http,
             now=elapsed,
             environments=environments,
         )
@@ -147,20 +203,20 @@ class Client(WebhookHandlers):
         self._jwks: JWKSClient | None = None
         self._delivery = PostStreamDelivery(
             api_url=self._api_url,
-            transport=self._transport,
+            transport=self._http,
             metering=lambda: self._bootstrap.get().metering,
-            now=_now,
-            sleep=_sleep,
+            now=now,
+            sleep=sleep,
         )
         self._jwks_lock = threading.Lock()
         self._webhooks = Receiver(
             secret_key=secret_key,
             api_url=self._api_url,
-            transport=self._transport,
+            transport=self._http,
             authorization=self._webhook_authorization,
             explicit_secrets=webhook_secrets,
             store=webhook_store,
-            now=_now,
+            now=now,
             logger=self._logger,
         )
 
@@ -169,6 +225,28 @@ class Client(WebhookHandlers):
         self._pending: set[Future[Any]] = set()
         self._closed = False
         self._warming: dict[asyncio.AbstractEventLoop, asyncio.Future[None]] = {}
+
+    def __enter__(self) -> Client:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    async def __aenter__(self) -> Client:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self.close_async()
 
     def __repr__(self) -> str:
         return f"<farthershore_backend.Client api_url={self._api_url!r}>"
@@ -211,7 +289,7 @@ class Client(WebhookHandlers):
         finally:
             # A process told to stop while it was loading stays "stopping".
             if not self._closed:
-                self._report_health("ready")
+                self._report_health(_READY)
 
     async def ready_async(
         self, routes: Iterable[tuple[str, str]] | None = None
@@ -251,13 +329,13 @@ class Client(WebhookHandlers):
         return ReplayProtection(mode=ReplayMode.SINGLE_INSTANCE, cross_replica=False)
 
     def _post_report(self, path: str, body: dict[str, Any]) -> None:
-        response = self._transport(
+        response = self._http(
             HTTPRequest(
-                method="POST",
+                method=_names.METHOD_POST,
                 url=self._api_url + path,
                 headers={
-                    "Authorization": f"Bearer {self._secret_key}",
-                    "Content-Type": "application/json",
+                    _names.HEADER_AUTHORIZATION: _names.BEARER + self._secret_key,
+                    _names.HEADER_CONTENT_TYPE: _names.JSON,
                 },
                 body=dumps(body),
                 timeout=_HEALTH_TIMEOUT,
@@ -266,7 +344,7 @@ class Client(WebhookHandlers):
         if not 200 <= response.status <= 299:
             raise OSError(f"the platform answered {path} with HTTP {response.status}")
 
-    def close(self, timeout: float | None = 30.0) -> bool:
+    def close(self, timeout: float | None = _CLOSE_TIMEOUT) -> bool:
         """Wait for usage still being delivered, then report this process as stopping.
 
         Call it after the server has stopped accepting requests. Returns
@@ -281,12 +359,12 @@ class Client(WebhookHandlers):
         if executor is not None:
             executor.shutdown(wait=False)
         if not already_closed:
-            self._report_health("stopping")
-        if self._owned_transport is not None:
-            self._owned_transport.close()
+            self._report_health(_STOPPING)
+        if self._owned_http is not None:
+            self._owned_http.close()
         return not unfinished
 
-    async def close_async(self, timeout: float | None = 30.0) -> bool:
+    async def close_async(self, timeout: float | None = _CLOSE_TIMEOUT) -> bool:
         """Like :meth:`close`, without blocking the event loop."""
         return await asyncio.to_thread(self.close, timeout)
 
@@ -295,13 +373,13 @@ class Client(WebhookHandlers):
         if self._instance_id:
             payload["instanceId"] = self._instance_id
         try:
-            self._transport(
+            self._http(
                 HTTPRequest(
-                    method="POST",
+                    method=_names.METHOD_POST,
                     url=self._api_url + _HEALTH_PATH,
                     headers={
-                        "Authorization": f"Bearer {self._secret_key}",
-                        "Content-Type": "application/json",
+                        _names.HEADER_AUTHORIZATION: _names.BEARER + self._secret_key,
+                        _names.HEADER_CONTENT_TYPE: _names.JSON,
                     },
                     body=dumps(payload),
                     timeout=_HEALTH_TIMEOUT,
@@ -310,7 +388,7 @@ class Client(WebhookHandlers):
         except Exception as error:
             self._logger.debug("health status %r was not reported: %s", status, error)
 
-    def verify_request(self, request: Request) -> Context:
+    def verify_request(self, request: IncomingRequest) -> Context:
         """Verify that a request was signed by the gateway.
 
         The request must also be unchanged and not replayed. Every failure
@@ -327,7 +405,7 @@ class Client(WebhookHandlers):
         self._consume(self._seen(checked.request_id))
         return self._complete(request, config, checked)
 
-    async def verify_request_async(self, request: Request) -> Context:
+    async def verify_request_async(self, request: IncomingRequest) -> Context:
         """Like :meth:`verify_request`, without blocking the event loop.
 
         Once configuration and keys are cached it runs inline and makes no
@@ -339,7 +417,7 @@ class Client(WebhookHandlers):
             try:
                 config, checked = self._check(request, blocking=False)
             except WouldBlock:
-                await self._warm(request.headers.get(_wire.HEADER_KEY_ID))
+                await self._warm(request.headers.get(_names.HEADER_KEY_ID))
                 try:
                     config, checked = self._check(request, blocking=False)
                 except WouldBlock:
@@ -379,11 +457,11 @@ class Client(WebhookHandlers):
         with self._jwks_lock:
             if self._jwks is None:
                 self._jwks = JWKSClient(
-                    url=config.jwks_url, transport=self._transport, now=self._elapsed
+                    url=config.jwks_url, transport=self._http, now=self._elapsed
                 )
             return self._jwks
 
-    def _check(self, request: Request, blocking: bool) -> tuple[Config, Checked]:
+    def _check(self, request: IncomingRequest, blocking: bool) -> tuple[Config, Checked]:
         # A request with missing or malformed platform headers is refused
         # before the configuration is loaded, so traffic that did not come
         # through the gateway never causes a platform call.
@@ -418,36 +496,38 @@ class Client(WebhookHandlers):
         # traffic cannot fill the store.
         if isinstance(seen, Exception):
             raise FartherShoreError(
-                Code.REPLAYED_NONCE,
+                ErrorCode.REPLAYED_NONCE,
                 "replay store is unavailable, refusing the request rather than skipping "
                 f"one-time-use enforcement: {seen}",
             )
         if seen is not False:
             raise FartherShoreError(
-                Code.REPLAYED_NONCE, "x-fs-request-id has already been seen (replay)"
+                ErrorCode.REPLAYED_NONCE,
+                f"{_names.HEADER_REQUEST_ID} has already been seen (replay)",
             )
 
-    def _complete(self, request: Request, config: Config, checked: Checked) -> Context:
+    def _complete(self, request: IncomingRequest, config: Config, checked: Checked) -> Context:
         principal = None
         if checked.signed is not None:
             principal = principal_from_context(checked.signed)
             if principal is None:
                 raise FartherShoreError(
-                    Code.CONTEXT_UNVERIFIED,
+                    ErrorCode.CONTEXT_UNVERIFIED,
                     "x-fs-context carried an invalid or incomplete caller identity",
                 )
         post_stream_routes = config.metering.post_stream_route_ids
-        warning = (
-            _NO_POST_STREAM
-            if post_stream_routes is not None and checked.route_id not in post_stream_routes
-            else None
-        )
+        warning = None
+        if post_stream_routes is not None and checked.route_id not in post_stream_routes:
+            warning = _NO_POST_STREAM
         context: Context
 
         def deliver(measurements: list[Measurement], units: dict[str, str] | None) -> None:
             self._delivery.deliver(context, measurements, units)
 
-        context = Context(
+        kind: type[Context] = Context
+        if principal is not None:
+            kind = CallerContext
+        context = kind(
             environment=checked.environment,
             request_id=checked.request_id,
             business_id=checked.business_id,

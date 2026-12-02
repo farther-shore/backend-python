@@ -1,5 +1,58 @@
 # Changelog
 
+## Unreleased
+
+## 0.2.0
+
+The API now reads the same as the other Farther Shore backend SDKs. Breaking
+changes:
+
+- `Code` is now `ErrorCode`, `Via` is `MemberVia`, `EventType` is
+  `WebhookEventType`, `Request` is `IncomingRequest`. Every fixed value is a
+  `str` enum; `status_for_code(code)` gives a code's HTTP status from one
+  table.
+- `Usage` takes keyword arguments only, `Usage(meter=..., values=...)`, and
+  raises `UsageError` when it is created malformed. A units-only report is
+  `Usage(units_consumed={...})`.
+- `Client` takes keyword arguments only. `transport=` is now `http_client=`
+  (an `HTTPClient`); `logger=` is new. Only `FS_SECRET_KEY` is read from the
+  environment: `FS_CORE_URL` is no longer read, pass `api_url=`. A client is a
+  context manager (`with` and `async with` close it).
+- Errors: `FartherShoreError` is the root of every SDK error, with
+  `code: ErrorCode | None` and `status: int | None` from the table (no status
+  override). `ConfigurationError` (`invalid_configuration`, a `ValueError`) is
+  raised for an option the client cannot honour. `WebhookVerificationError`
+  and `ReportError` now derive from `FartherShoreError`; `ReportError`'s
+  platform fields are `platform_code`, `platform_message` and
+  `platform_status`. A bootstrap failure answers with its table status
+  (`jwks_unavailable` is 401).
+- `Environments` is gone: use `EnvironmentSelector.production()`,
+  `.preview(name)` and `.all_previews()`.
+- One `require_principal(ctx, *, permission=None)`, returning a
+  `CallerContext` whose `principal` and `signed_context` are not optional. The
+  adapter-specific `require_principal` functions are removed; in FastAPI,
+  `requires(permission)` is the dependency, and `Caller` is a `CallerContext`.
+- Every adapter takes the client explicitly: `FartherShoreMiddleware(app,
+client=fs)`, `FartherShore(app, client=fs)`, and Django's
+  `FARTHERSHORE_CLIENT` setting is required.
+- `WebhookEvent.type` is a `WebhookEventType`, or a plain string for a type
+  newer than the SDK. `WebhookOutcome` names what happened to an accepted
+  delivery.
+- `farthershore_backend.testing`: `FakePlatform.client(**options)` takes
+  `http_client=`.
+- The `SECRET_KEY_ENV`, `WEBHOOK_PATH` and `DEFAULT_API_URL` constants are
+  exported.
+
+### Fixed
+
+- A backend added while the process runs (for example a new preview deployment
+  bound to the same origin) is served after one configuration refresh instead
+  of being refused until the next periodic refresh. The backend id is checked
+  only after the signature verifies, so a request with a bad signature never
+  triggers a refresh, and the refresh is rate limited per backend id and shared
+  with the environment and route checks.
+- `FakePlatform.sign` takes `backend_id`, to sign for another backend.
+
 ## 0.1.0
 
 First release.

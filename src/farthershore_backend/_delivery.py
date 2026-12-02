@@ -8,9 +8,9 @@ from collections.abc import Callable
 from datetime import timezone
 from typing import TYPE_CHECKING, Any
 
-from . import _wire
+from . import _names, _wire
 from ._errors import FartherShoreError, ReportError
-from ._http import HTTPRequest, HTTPResponse, Transport
+from ._http import HTTPClient, HTTPRequest, HTTPResponse
 from ._platform import Metering, error_body
 from ._usage import MEASUREMENTS_VERSION, Measurement, dumps, meter_totals
 
@@ -29,7 +29,7 @@ class PostStreamDelivery:
         self,
         *,
         api_url: str,
-        transport: Transport,
+        transport: HTTPClient,
         metering: Callable[[], Metering],
         now: Callable[[], float],
         sleep: Callable[[float], None],
@@ -81,13 +81,13 @@ class PostStreamDelivery:
             endpoint = self._api_url + endpoint
         self._send(
             HTTPRequest(
-                method="POST",
+                method=_names.METHOD_POST,
                 url=endpoint,
                 headers={
-                    "Authorization": f"Bearer {metering.credential}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                    _wire.HEADER_METERING_SIGNATURE: _wire.hmac_base64url(
+                    _names.HEADER_AUTHORIZATION: _names.BEARER + metering.credential,
+                    _names.HEADER_CONTENT_TYPE: _names.JSON,
+                    _names.HEADER_ACCEPT: _names.JSON,
+                    _names.HEADER_METERING_SIGNATURE: _wire.hmac_base64url(
                         body, metering.credential
                     ),
                 },
@@ -122,16 +122,19 @@ class PostStreamDelivery:
                 if response is None:
                     raise ReportError(str(failure)) from failure
                 code, message = error_body(response)
+                reason = f"the platform returned HTTP {response.status}"
+                if code:
+                    reason += f" {code}"
                 raise ReportError(
-                    f"the platform returned HTTP {response.status}" + (f" {code}" if code else ""),
-                    code=code or None,
-                    message=message or None,
-                    status=response.status,
+                    reason,
+                    platform_code=code or None,
+                    platform_message=message or None,
+                    platform_status=response.status,
                 )
             delay = _RETRY_DELAYS[attempt]
-            retry_after = (
-                self._retry_after(response.headers.get("retry-after")) if response else None
-            )
+            retry_after = None
+            if response is not None:
+                retry_after = self._retry_after(response.headers.get(_names.LOWER_RETRY_AFTER))
             if retry_after is not None:
                 delay = min(retry_after, _MAX_RETRY_AFTER)
             self._sleep(delay)
@@ -150,4 +153,7 @@ class PostStreamDelivery:
             if at.tzinfo is None:
                 at = at.replace(tzinfo=timezone.utc)
             return max(0.0, at.timestamp() - self._now())
-        return seconds if seconds >= 0 else None
+        # `not >= 0` also refuses NaN, which no comparison accepts.
+        if not seconds >= 0:
+            return None
+        return seconds

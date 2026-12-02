@@ -12,11 +12,11 @@ Shore API. A minimal ASGI backend::
     from farthershore_backend.asgi import FartherShoreMiddleware, get_context
 
     fs = Client()  # reads FS_SECRET_KEY
-    app = FartherShoreMiddleware(app, fs)
+    app = FartherShoreMiddleware(app, client=fs)
 
     async def create_widget(request):
-        verified = require_principal(get_context(request), permission="widgets:write")
-        verified.report(Usage("widgets", {"widgets": 1}))
+        caller = require_principal(get_context(request), permission="widgets:write")
+        caller.report(Usage(meter="widgets", values={"created": 1}))
         ...
 
 Framework integrations live in :mod:`farthershore_backend.asgi`,
@@ -25,16 +25,21 @@ Framework integrations live in :mod:`farthershore_backend.asgi`,
 Test helpers live in :mod:`farthershore_backend.testing`.
 """
 
-from ._claims import Principal, SignedContext, Subject, SubjectKind, Via, decode_context
-from ._client import Client
-from ._context import Context
-from ._environments import Environments, EnvironmentSelector
-from ._errors import Code, FartherShoreError, ReportError, Transport, UsageError, status_for_code
-from ._http import HTTPRequest, HTTPResponse
+from ._claims import Principal, SignedContext, Subject, decode_context
+from ._client import DEFAULT_API_URL, Client
+from ._context import CallerContext, Context
+from ._environments import EnvironmentSelector
+from ._errors import (
+    ConfigurationError,
+    FartherShoreError,
+    ReportError,
+    UsageError,
+    WebhookVerificationError,
+)
+from ._http import HTTPClient, HTTPRequest, HTTPResponse
 from ._nonce import AsyncNonceStore, MemoryNonceStore, NonceStore
 from ._permissions import (
     READ_METHODS,
-    CredentialKind,
     credential_kind,
     has_permission,
     is_portal_session,
@@ -45,43 +50,56 @@ from ._permissions import (
     require_service,
     route_permission,
 )
-from ._platform import Environment, EnvironmentKind
+from ._platform import Environment
 from ._routes import ReconcileResult
-from ._status import HealthReport, ReplayMode, ReplayProtection
+from ._status import HealthReport, ReplayProtection
 from ._usage import ReportResult, ResponseHeaders, StreamMeter, Usage
-from ._verify import Request
+from ._verify import IncomingRequest
 from ._version import __version__
-from ._webhooks import (
-    EventType,
-    WebhookClaim,
+from ._vocabulary import (
+    SECRET_KEY_ENV,
+    WEBHOOK_PATH,
+    CredentialKind,
+    EnvironmentKind,
+    ErrorCode,
+    MemberVia,
+    ReplayMode,
+    SubjectKind,
+    Transport,
     WebhookClaimState,
-    WebhookDelivery,
-    WebhookEvent,
-    WebhookResponse,
-    WebhookStore,
-    WebhookVerificationError,
+    WebhookEventType,
+    WebhookOutcome,
     WebhookVerificationReason,
-    verify_webhook,
+    status_for_code,
 )
+from ._webhook_events import WebhookEvent
+from ._webhook_signing import WebhookDelivery, verify_webhook
+from ._webhook_store import WebhookClaim, WebhookResponse, WebhookStore
 from ._wire import MAX_BODY_BYTES, body_hash_exempt
 
 __all__ = [
+    "DEFAULT_API_URL",
     "MAX_BODY_BYTES",
     "READ_METHODS",
+    "SECRET_KEY_ENV",
+    "WEBHOOK_PATH",
     "AsyncNonceStore",
+    "CallerContext",
     "Client",
-    "Code",
+    "ConfigurationError",
     "Context",
     "CredentialKind",
     "Environment",
     "EnvironmentKind",
     "EnvironmentSelector",
-    "Environments",
-    "EventType",
+    "ErrorCode",
     "FartherShoreError",
+    "HTTPClient",
     "HTTPRequest",
     "HTTPResponse",
     "HealthReport",
+    "IncomingRequest",
+    "MemberVia",
     "MemoryNonceStore",
     "NonceStore",
     "Principal",
@@ -90,7 +108,6 @@ __all__ = [
     "ReplayProtection",
     "ReportError",
     "ReportResult",
-    "Request",
     "ResponseHeaders",
     "SignedContext",
     "StreamMeter",
@@ -99,11 +116,12 @@ __all__ = [
     "Transport",
     "Usage",
     "UsageError",
-    "Via",
     "WebhookClaim",
     "WebhookClaimState",
     "WebhookDelivery",
     "WebhookEvent",
+    "WebhookEventType",
+    "WebhookOutcome",
     "WebhookResponse",
     "WebhookStore",
     "WebhookVerificationError",

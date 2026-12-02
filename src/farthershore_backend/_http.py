@@ -38,7 +38,12 @@ class HTTPResponse:
     body: bytes = b""
 
 
-Transport = Callable[[HTTPRequest], HTTPResponse]
+HTTPClient = Callable[[HTTPRequest], HTTPResponse]
+"""The function the SDK makes HTTP calls with: ``Client(http_client=...)``."""
+
+_HTTPS = "https"
+_HTTP = "http"
+_DEFAULT_PORTS = {_HTTPS: 443, _HTTP: 80}
 
 _CLOSED_BY_SERVER = (
     http.client.RemoteDisconnected,
@@ -49,7 +54,7 @@ _CLOSED_BY_SERVER = (
 
 
 class PooledTransport:
-    """The default transport: the standard library's HTTP client with keep-alive."""
+    """The default HTTP client: the standard library's, with keep-alive."""
 
     def __init__(self, *, max_idle_per_host: int = 4) -> None:
         self._max_idle = max_idle_per_host
@@ -60,11 +65,13 @@ class PooledTransport:
 
     def __call__(self, request: HTTPRequest) -> HTTPResponse:
         parts = urlsplit(request.url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
+        if parts.scheme not in _DEFAULT_PORTS or not parts.hostname:
             raise ValueError(f"unsupported URL: {request.url!r}")
-        port = parts.port or (443 if parts.scheme == "https" else 80)
+        port = parts.port or _DEFAULT_PORTS[parts.scheme]
         key = (parts.scheme, parts.hostname, port)
-        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        target = parts.path or "/"
+        if parts.query:
+            target += f"?{parts.query}"
         retried = False
         while True:
             connection, reused = self._acquire(key, request.timeout, fresh=retried)
@@ -111,14 +118,16 @@ class PooledTransport:
                 # A forked worker must not write on its parent's connections.
                 self._pid, self._idle = os.getpid(), {}
             connections = self._idle.get(key)
-            connection = connections.pop() if connections and not fresh else None
+            connection = None
+            if connections and not fresh:
+                connection = connections.pop()
         if connection is not None:
             connection.timeout = timeout
             if connection.sock is not None:
                 connection.sock.settimeout(timeout)
             return connection, True
         scheme, host, port = key
-        if scheme == "https":
+        if scheme == _HTTPS:
             if self._tls is None:
                 self._tls = ssl.create_default_context()
             return http.client.HTTPSConnection(

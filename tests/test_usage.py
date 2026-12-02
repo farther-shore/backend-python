@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -10,25 +11,29 @@ from conftest import CALLER, Clock, Platform
 from farthershore_backend import (
     Client,
     Context,
+    ErrorCode,
     HTTPResponse,
+    IncomingRequest,
     ReportError,
-    Request,
+    Transport,
     Usage,
     UsageError,
     _wire,
 )
 from farthershore_backend.adapter import ResponseState
 
-CALL = Usage("calls", {"calls": 1})
+CALL = Usage(meter="calls", values={"calls": 1})
 
 
 def verified(
     platform: Platform, client: Client, clock: Clock, *, response: Any = "new", **sign: Any
 ) -> tuple[Context, ResponseState | None]:
-    state = ResponseState() if response == "new" else response
+    state = response
+    if response == "new":
+        state = ResponseState()
     request = platform.request(caller=CALLER, clock=clock, **sign)
     context = client.verify_request(
-        Request(
+        IncomingRequest(
             method=request.method,
             path=request.path,
             raw_query=request.raw_query,
@@ -61,7 +66,7 @@ def test_usage_before_the_response_rides_the_headers(
 ) -> None:
     context, state = verified(platform, client, clock, target="/v1/echo?x=1")
     calls = len(platform.calls)
-    assert context.report(CALL).transport == "in_band"
+    assert context.report(CALL).transport == Transport.RESPONSE_HEADERS
     assert len(platform.calls) == calls
     headers = state.start()
     payload = headers["x-fs-metering"]
@@ -82,9 +87,11 @@ def test_header_payload_orders_keys_and_sums_meters(
     context, state = verified(platform, client, clock)
     context.report(
         Usage(
-            "tokens", {"output_tokens": 5, "input_tokens": 7}, dims={"tier": "pro", "model": "m"}
+            meter="tokens",
+            values={"output_tokens": 5, "input_tokens": 7},
+            dims={"tier": "pro", "model": "m"},
         ),
-        Usage("calls", {"calls": 1}, dims={"model": "m", "tier": "pro"}),
+        Usage(meter="calls", values={"calls": 1}, dims={"model": "m", "tier": "pro"}),
         Usage(units_consumed={"credits": "1.5"}),
     )
     payload = state.start()["x-fs-metering"]
@@ -103,7 +110,9 @@ def test_reports_before_the_response_accumulate(
 ) -> None:
     context, state = verified(platform, client, clock)
     context.report(CALL)
-    context.report(Usage("tokens", {"output_tokens": 3}), Usage(units_consumed={"usd": "0.25"}))
+    context.report(
+        Usage(meter="tokens", values={"output_tokens": 3}), Usage(units_consumed={"usd": "0.25"})
+    )
     context.report(Usage(units_consumed={"usd": "0.75"}))
     payload = stamped(platform, state)
     assert payload["rawDimsUnits"] == {"calls": 1, "tokens": 3}
@@ -124,7 +133,10 @@ def test_usage_after_the_response_is_delivered_once(
 ) -> None:
     context, state = verified(platform, client, clock)
     state.start()
-    assert context.report(CALL, Usage(units_consumed={"credits": "2"})).transport == "post_stream"
+    assert (
+        context.report(CALL, Usage(units_consumed={"credits": "2"})).transport
+        == Transport.POST_STREAM
+    )
     assert len(platform.reports) == 1
     report = platform.reports[0]
     assert (report.request_id, report.subscription_id) == (context.request_id, "sub_test")
@@ -171,7 +183,7 @@ def test_without_a_response_usage_is_delivered(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
     context, _ = verified(platform, client, clock, response=None)
-    assert context.report(CALL).transport == "post_stream"
+    assert context.report(CALL).transport == Transport.POST_STREAM
     assert len(platform.reports) == 1
 
 
@@ -179,9 +191,9 @@ def test_a_second_dims_set_cannot_join_stamped_usage(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
     context, state = verified(platform, client, clock)
-    context.report(Usage("tokens", {"n": 1}, dims={"model": "a"}))
+    context.report(Usage(meter="tokens", values={"n": 1}, dims={"model": "a"}))
     with pytest.raises(ReportError):
-        context.report(Usage("tokens", {"n": 1}, dims={"model": "b"}))
+        context.report(Usage(meter="tokens", values={"n": 1}, dims={"model": "b"}))
     assert stamped(platform, state)["rawDimsUnits"] == {"tokens": 1}
     assert platform.reports == []
 
@@ -189,49 +201,76 @@ def test_a_second_dims_set_cannot_join_stamped_usage(
 @pytest.mark.parametrize(
     ("usage", "code"),
     [
-        ((), "invalid_meter_key"),
-        ((Usage("Calls", {"calls": 1}),), "invalid_meter_key"),
-        ((Usage("", {"calls": 1}),), "invalid_meter_key"),
-        ((Usage("a" * 65, {"calls": 1}),), "invalid_meter_key"),
-        ((Usage("calls\n", {"calls": 1}),), "invalid_meter_key"),
-        ((Usage("calls", {}),), "invalid_meter_key"),
-        ((Usage("calls"),), "invalid_meter_key"),
-        ((Usage("calls", {"Calls": 1}),), "invalid_meter_key"),
-        ((Usage("calls", {"calls": -1}),), "invalid_meter_value"),
-        ((Usage("calls", {"calls": 1.5}),), "invalid_meter_value"),  # type: ignore[dict-item]
-        ((Usage("calls", {"calls": True}),), "invalid_meter_value"),
-        ((Usage("calls", {"calls": 2**53}),), "invalid_meter_value"),
-        ((Usage("calls", {"calls": 1}, dims={"Model": "a"}),), "invalid_meter_key"),
-        ((Usage("calls", {"calls": 1}, dims={"model": ""}),), "invalid_meter_key"),
-        ((Usage("calls", {"calls": 1}, dims={"model": "a b"}),), "invalid_meter_key"),
-        ((Usage("calls", {"calls": 1}, dims={"model": "é"}),), "invalid_meter_key"),
+        (lambda: (), ErrorCode.INVALID_METER_KEY),
+        (lambda: (Usage(meter="Calls", values={"calls": 1}),), ErrorCode.INVALID_METER_KEY),
+        (lambda: (Usage(meter="", values={"calls": 1}),), ErrorCode.INVALID_METER_KEY),
+        (lambda: (Usage(meter="a" * 65, values={"calls": 1}),), ErrorCode.INVALID_METER_KEY),
+        (lambda: (Usage(meter="calls\n", values={"calls": 1}),), ErrorCode.INVALID_METER_KEY),
+        (lambda: (Usage(meter="calls", values={}),), ErrorCode.INVALID_METER_KEY),
+        (lambda: (Usage(meter="calls"),), ErrorCode.INVALID_METER_KEY),
+        (lambda: (Usage(meter="calls", values={"Calls": 1}),), ErrorCode.INVALID_METER_KEY),
+        (lambda: (Usage(meter="calls", values={"calls": -1}),), ErrorCode.INVALID_METER_VALUE),
+        (lambda: (Usage(meter="calls", values={"calls": 1.5}),), "invalid_meter_value"),  # type: ignore[dict-item]
+        (lambda: (Usage(meter="calls", values={"calls": True}),), ErrorCode.INVALID_METER_VALUE),
+        (lambda: (Usage(meter="calls", values={"calls": 2**53}),), ErrorCode.INVALID_METER_VALUE),
         (
-            (Usage("a", {"n": 1}, dims={"m": "x"}), Usage("b", {"n": 1}, dims={"m": "y"})),
-            "invalid_meter_value",
+            lambda: (Usage(meter="calls", values={"calls": 1}, dims={"Model": "a"}),),
+            ErrorCode.INVALID_METER_KEY,
         ),
-        ((Usage(units_consumed={}),), "invalid_units_consumed"),
-        ((Usage(units_consumed={"credits": "1.2345678901"}),), "invalid_units_consumed"),
-        ((Usage(units_consumed={"credits": "01"}),), "invalid_units_consumed"),
-        ((Usage(units_consumed={"credits": "-1"}),), "invalid_units_consumed"),
-        ((Usage(units_consumed={"credits": "1234567890"}),), "invalid_units_consumed"),
-        ((Usage(units_consumed={"credits": 1.5}),), "invalid_units_consumed"),  # type: ignore[dict-item]
-        ((Usage(units_consumed={"__proto__": "1"}),), "invalid_units_consumed"),
-        ((Usage(units_consumed={"bad key": "1"}),), "invalid_units_consumed"),
-        ((Usage(units_consumed={f"u{i}": "1" for i in range(17)}),), "invalid_units_consumed"),
         (
-            (Usage(units_consumed={"c": "999999999"}), Usage(units_consumed={"c": "1"})),
-            "invalid_units_consumed",
+            lambda: (Usage(meter="calls", values={"calls": 1}, dims={"model": ""}),),
+            ErrorCode.INVALID_METER_KEY,
         ),
-        (({"meter": "calls"},), "invalid_meter_key"),
+        (
+            lambda: (Usage(meter="calls", values={"calls": 1}, dims={"model": "a b"}),),
+            ErrorCode.INVALID_METER_KEY,
+        ),
+        (
+            lambda: (Usage(meter="calls", values={"calls": 1}, dims={"model": "é"}),),
+            ErrorCode.INVALID_METER_KEY,
+        ),
+        (
+            lambda: (
+                Usage(meter="a", values={"n": 1}, dims={"m": "x"}),
+                Usage(meter="b", values={"n": 1}, dims={"m": "y"}),
+            ),
+            ErrorCode.INVALID_METER_VALUE,
+        ),
+        (lambda: (Usage(units_consumed={}),), ErrorCode.INVALID_UNITS_CONSUMED),
+        (
+            lambda: (Usage(units_consumed={"credits": "1.2345678901"}),),
+            ErrorCode.INVALID_UNITS_CONSUMED,
+        ),
+        (lambda: (Usage(units_consumed={"credits": "01"}),), ErrorCode.INVALID_UNITS_CONSUMED),
+        (lambda: (Usage(units_consumed={"credits": "-1"}),), ErrorCode.INVALID_UNITS_CONSUMED),
+        (
+            lambda: (Usage(units_consumed={"credits": "1234567890"}),),
+            ErrorCode.INVALID_UNITS_CONSUMED,
+        ),
+        (lambda: (Usage(units_consumed={"credits": 1.5}),), "invalid_units_consumed"),  # type: ignore[dict-item]
+        (lambda: (Usage(units_consumed={"__proto__": "1"}),), ErrorCode.INVALID_UNITS_CONSUMED),
+        (lambda: (Usage(units_consumed={"bad key": "1"}),), ErrorCode.INVALID_UNITS_CONSUMED),
+        (
+            lambda: (Usage(units_consumed={f"u{i}": "1" for i in range(17)}),),
+            ErrorCode.INVALID_UNITS_CONSUMED,
+        ),
+        (
+            lambda: (Usage(units_consumed={"c": "999999999"}), Usage(units_consumed={"c": "1"})),
+            ErrorCode.INVALID_UNITS_CONSUMED,
+        ),
+        (lambda: ({"meter": "calls"},), ErrorCode.INVALID_METER_KEY),
     ],
-    ids=str,
 )
 def test_malformed_usage_is_refused_and_nothing_is_reported(
-    platform: Platform, client: Client, clock: Clock, usage: tuple[Usage, ...], code: str
+    platform: Platform,
+    client: Client,
+    clock: Clock,
+    usage: Callable[[], tuple[Usage, ...]],
+    code: str,
 ) -> None:
     context, state = verified(platform, client, clock)
     with pytest.raises(UsageError) as caught:
-        context.report(*usage)
+        context.report(*usage())
     assert caught.value.code == code
     assert state.start() == {}
     assert platform.reports == []
@@ -255,19 +294,19 @@ def test_stream_meter_sums_and_reports_once(
     assert context.meter_stream() is meter
     state.start()
     for _ in range(3):
-        meter.add(Usage("tokens", {"output_tokens": 2}))
+        meter.add(Usage(meter="tokens", values={"output_tokens": 2}))
     meter.add(Usage(units_consumed={"credits": "0.5"}))
-    meter.add(Usage("calls", {"calls": 1}, units_consumed={"credits": "0.5"}))
+    meter.add(Usage(meter="calls", values={"calls": 1}, units_consumed={"credits": "0.5"}))
     assert not meter.ended
-    assert meter.end().transport == "post_stream"
+    assert meter.end().transport == Transport.POST_STREAM
     assert meter.ended
-    assert meter.end().transport == "post_stream"
-    assert meter.abort().transport == "post_stream"
+    assert meter.end().transport == Transport.POST_STREAM
+    assert meter.abort().transport == Transport.POST_STREAM
     assert len(platform.reports) == 1
     assert platform.reports[0].usage == {"tokens": {"output_tokens": 6}, "calls": {"calls": 1}}
     assert platform.reports[0].units_consumed == {"credits": "1"}
     with pytest.raises(UsageError, match="after the stream meter ended"):
-        meter.add(Usage("tokens", {"output_tokens": 1}))
+        meter.add(Usage(meter="tokens", values={"output_tokens": 1}))
 
 
 def test_stream_meter_ended_before_the_response_rides_the_headers(
@@ -275,8 +314,8 @@ def test_stream_meter_ended_before_the_response_rides_the_headers(
 ) -> None:
     context, state = verified(platform, client, clock)
     meter = context.meter_stream()
-    meter.add(Usage("tokens", {"output_tokens": 4}))
-    assert meter.end().transport == "in_band"
+    meter.add(Usage(meter="tokens", values={"output_tokens": 4}))
+    assert meter.end().transport == Transport.RESPONSE_HEADERS
     assert stamped(platform, state)["rawDimsUnits"] == {"tokens": 4}
     assert platform.reports == []
 
@@ -286,16 +325,25 @@ def test_stream_meter_refuses_malformed_usage_without_losing_its_total(
 ) -> None:
     context, state = verified(platform, client, clock)
     meter = context.meter_stream()
-    meter.add(Usage("tokens", {"output_tokens": 2}, dims={"model": "a"}))
+    meter.add(Usage(meter="tokens", values={"output_tokens": 2}, dims={"model": "a"}))
     for bad in (
-        Usage("tokens", {"output_tokens": 1}, dims={"model": "b"}),
-        Usage("tokens", {"output_tokens": 1}),
-        Usage("Tokens", {"output_tokens": 1}, dims={"model": "a"}),
-        Usage("tokens", {"output_tokens": 2**53 - 2}, dims={"model": "a"}),
-        Usage("tokens", {"output_tokens": 1}, dims={"model": "a"}, units_consumed={"x": "bad"}),
+        Usage(meter="tokens", values={"output_tokens": 1}, dims={"model": "b"}),
+        Usage(meter="tokens", values={"output_tokens": 1}),
+        Usage(meter="tokens", values={"output_tokens": 2**53 - 2}, dims={"model": "a"}),
     ):
         with pytest.raises(UsageError):
             meter.add(bad)
+    with pytest.raises(UsageError):
+        meter.add(Usage(meter="Tokens", values={"output_tokens": 1}, dims={"model": "a"}))
+    with pytest.raises(UsageError):
+        meter.add(
+            Usage(
+                meter="tokens",
+                values={"output_tokens": 1},
+                dims={"model": "a"},
+                units_consumed={"x": "bad"},
+            )
+        )
     meter.end()
     assert stamped(platform, state)["measurements"] == [
         {"meter": "tokens", "values": {"output_tokens": 2}, "dims": {"model": "a"}}
@@ -306,7 +354,7 @@ def test_an_empty_stream_meter_reports_nothing(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
     context, state = verified(platform, client, clock)
-    assert context.meter_stream().end().transport == "post_stream"
+    assert context.meter_stream().end().transport == Transport.POST_STREAM
     assert state.start() == {}
     assert platform.reports == []
 
@@ -319,7 +367,7 @@ def test_stream_meter_is_safe_to_add_to_from_many_threads(
 
     def work() -> None:
         for _ in range(500):
-            meter.add(Usage("tokens", {"output_tokens": 1}))
+            meter.add(Usage(meter="tokens", values={"output_tokens": 1}))
 
     threads = [threading.Thread(target=work) for _ in range(8)]
     for thread in threads:
@@ -334,7 +382,7 @@ def test_finish_settles_an_open_meter_on_the_headers(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
     context, state = verified(platform, client, clock)
-    context.meter_stream().add(Usage("tokens", {"output_tokens": 9}))
+    context.meter_stream().add(Usage(meter="tokens", values={"output_tokens": 9}))
     context.finish()
     context.finish()
     assert stamped(platform, state)["rawDimsUnits"] == {"tokens": 9}
@@ -345,7 +393,7 @@ def test_finish_delivers_in_the_background_once_the_response_started(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
     context, state = verified(platform, client, clock)
-    context.meter_stream().add(Usage("tokens", {"output_tokens": 5}))
+    context.meter_stream().add(Usage(meter="tokens", values={"output_tokens": 5}))
     state.start()
     context.finish()
     context.finish()
@@ -373,9 +421,9 @@ def test_close_reports_whether_deliveries_finished(platform: Platform, clock: Cl
             release.wait(5)
         return slow(request)
 
-    client = platform.client(_now=clock, transport=transport)
+    client = platform.client(_now=clock, http_client=transport)
     context, state = verified(platform, client, clock)
-    context.meter_stream().add(Usage("tokens", {"output_tokens": 5}))
+    context.meter_stream().add(Usage(meter="tokens", values={"output_tokens": 5}))
     state.start()
     context.finish()
     assert client.close(timeout=0.05) is False
@@ -401,7 +449,7 @@ def test_post_stream_delivery_respects_the_key_limits(
         context.report(CALL)
     other, _ = verified(platform, client, clock, response=None)
     with pytest.raises(ReportError, match="per-report maximum"):
-        other.report(Usage("tokens", {"output_tokens": 11}))
+        other.report(Usage(meter="tokens", values={"output_tokens": 11}))
     assert platform.reports == []
 
 
@@ -422,9 +470,9 @@ def test_post_stream_event_shape_and_signature(platform: Platform, clock: Clock)
             sent.append(request)
         return platform.transport(request)
 
-    client = platform.client(_now=clock, transport=transport)
+    client = platform.client(_now=clock, http_client=transport)
     context, _ = verified(platform, client, clock, response=None)
-    context.report(Usage("tokens", {"b": 2, "a": 1}, dims={"model": "m"}))
+    context.report(Usage(meter="tokens", values={"b": 2, "a": 1}, dims={"model": "m"}))
     (request,) = sent
     event = json.loads(request.body)
     nonce = event.pop("nonce")
@@ -483,7 +531,7 @@ class Flaky:
 def deliver(platform: Platform, clock: Clock, responses: list[Any]) -> tuple[Flaky, list[float]]:
     flaky = Flaky(platform, responses)
     slept: list[float] = []
-    client = platform.client(_now=clock, _sleep=slept.append, transport=flaky)
+    client = platform.client(_now=clock, _sleep=slept.append, http_client=flaky)
     context, _ = verified(platform, client, clock, response=None)
     context.report(CALL)
     return flaky, slept
@@ -504,8 +552,9 @@ def test_delivery_retries_then_succeeds(platform: Platform, clock: Clock) -> Non
 def test_delivery_gives_up_after_three_retries(platform: Platform, clock: Clock) -> None:
     with pytest.raises(ReportError) as caught:
         deliver(platform, clock, [unavailable()] * 4)
-    assert (caught.value.status, caught.value.code) == (503, "unavailable")
-    assert caught.value.transport == "post_stream"
+    assert (caught.value.platform_status, caught.value.platform_code) == (503, "unavailable")
+    assert (caught.value.code, caught.value.status) == (None, None)
+    assert caught.value.transport == Transport.POST_STREAM
     assert platform.reports == []
     with pytest.raises(ReportError, match="reset"):
         deliver(platform, clock, [OSError("reset")] * 4)
@@ -513,12 +562,12 @@ def test_delivery_gives_up_after_three_retries(platform: Platform, clock: Clock)
 
 def test_delivery_does_not_retry_a_refusal(platform: Platform, clock: Clock) -> None:
     flaky = Flaky(platform, [unavailable(400)])
-    client = platform.client(_now=clock, _sleep=lambda seconds: None, transport=flaky)
+    client = platform.client(_now=clock, _sleep=lambda seconds: None, http_client=flaky)
     context, _ = verified(platform, client, clock, response=None)
     with pytest.raises(ReportError) as caught:
         context.report(CALL)
     assert flaky.attempts == 1
-    assert caught.value.status == 400
+    assert caught.value.platform_status == 400
 
 
 def test_delivery_honours_retry_after(platform: Platform, clock: Clock) -> None:
@@ -532,6 +581,17 @@ def test_delivery_honours_retry_after(platform: Platform, clock: Clock) -> None:
         ],
     )
     assert slept == [2.0, 10.0, 0.5]
+
+
+def test_a_retry_after_that_is_not_a_number_uses_the_normal_delay(
+    platform: Platform, clock: Clock
+) -> None:
+    _, slept = deliver(
+        platform,
+        clock,
+        [unavailable(**{"retry-after": "NaN"}), unavailable(**{"retry-after": "-1"})],
+    )
+    assert slept == [0.1, 0.25]
 
 
 def test_fail_next_reports_in_the_test_kit(

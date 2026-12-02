@@ -2,104 +2,107 @@
 
 from __future__ import annotations
 
+import enum
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Generic, TypeVar
 
-from ._platform import Environment, EnvironmentKind
-from ._values import Value
+from ._platform import Environment
+from ._vocabulary import EnvironmentKind, WebhookEventType
 
 
-class EventType(Value):
-    """A platform webhook event type."""
+class _Field(enum.Enum):
+    """The type a key of an event's data must have when it is present."""
 
-    SUBSCRIPTION_CREATED = "subscription.created"
-    SUBSCRIPTION_UPDATED = "subscription.updated"
-    SUBSCRIPTION_CANCELED = "subscription.canceled"
-    PAYMENT_SUCCEEDED = "payment.succeeded"
-    PAYMENT_FAILED = "payment.failed"
-    ENTITLEMENT_CHANGED = "entitlement.changed"
-    USAGE_THRESHOLD_REACHED = "usage.threshold_reached"
-    BALANCE_LOW = "balance.low"
-    BALANCE_EXHAUSTED = "balance.exhausted"
-    CUSTOMER_CREATED = "customer.created"
-    CUSTOMER_DELETED = "customer.deleted"
-    CUSTOMER_MEMBER_ADDED = "customer.member.added"
-    CUSTOMER_MEMBER_UPDATED = "customer.member.updated"
-    CUSTOMER_MEMBER_REMOVED = "customer.member.removed"
-    WEBHOOK_TEST = "webhook.test"
-    """Sent when a test delivery is requested."""
+    STRING = enum.auto()
+    NUMBER = enum.auto()
+    STRING_OR_NULL = enum.auto()
+    NUMBER_OR_NULL = enum.auto()
+    STRINGS = enum.auto()
 
 
-TEST_EVENT = EventType.WEBHOOK_TEST
+TEST_EVENT = WebhookEventType.WEBHOOK_TEST
 
 _BALANCE_FIELDS = {
-    "customerId": "string",
-    "unitKind": "string",
-    "unitCode": "string",
-    "unitName": "string",
-    "available": "string",
-    "threshold": "string",
-    "occurredAt": "string",
+    "customerId": _Field.STRING,
+    "unitKind": _Field.STRING,
+    "unitCode": _Field.STRING,
+    "unitName": _Field.STRING,
+    "available": _Field.STRING,
+    "threshold": _Field.STRING,
+    "occurredAt": _Field.STRING,
 }
 _MEMBER_FIELDS = {
-    "customerId": "string",
-    "memberId": "string",
-    "email": "string|null",
-    "role": "string",
-    "roles": "string[]",
-    "permissions": "string[]",
-    "revision": "number",
+    "customerId": _Field.STRING,
+    "memberId": _Field.STRING,
+    "email": _Field.STRING_OR_NULL,
+    "role": _Field.STRING,
+    "roles": _Field.STRINGS,
+    "permissions": _Field.STRINGS,
+    "revision": _Field.NUMBER,
 }
 _PAYMENT_FIELDS = {
-    "subscriptionId": "string",
-    "invoiceId": "string",
-    "amount": "number|null",
-    "currency": "string|null",
-    "reason": "string",
+    "subscriptionId": _Field.STRING,
+    "invoiceId": _Field.STRING,
+    "amount": _Field.NUMBER_OR_NULL,
+    "currency": _Field.STRING_OR_NULL,
+    "reason": _Field.STRING,
 }
 
 # The typed keys of each event's data. A key may be absent; when present it
 # must have this type.
-DATA_FIELDS: dict[str, dict[str, str]] = {
-    "subscription.created": {"subscriptionId": "string", "compiledPlanId": "string|null"},
-    "subscription.updated": {
-        "subscriptionId": "string",
-        "reason": "string",
-        "lifecycle": "string",
-        "compiledPlanId": "string|null",
+DATA_FIELDS: dict[WebhookEventType, dict[str, _Field]] = {
+    WebhookEventType.SUBSCRIPTION_CREATED: {
+        "subscriptionId": _Field.STRING,
+        "compiledPlanId": _Field.STRING_OR_NULL,
     },
-    "subscription.canceled": {
-        "subscriptionId": "string",
-        "reason": "string",
-        "lifecycle": "string",
+    WebhookEventType.SUBSCRIPTION_UPDATED: {
+        "subscriptionId": _Field.STRING,
+        "reason": _Field.STRING,
+        "lifecycle": _Field.STRING,
+        "compiledPlanId": _Field.STRING_OR_NULL,
     },
-    "payment.succeeded": _PAYMENT_FIELDS,
-    "payment.failed": _PAYMENT_FIELDS,
-    "entitlement.changed": {
-        "compiledPlanId": "string",
-        "lineageId": "string|null",
-        "status": "string",
+    WebhookEventType.SUBSCRIPTION_CANCELED: {
+        "subscriptionId": _Field.STRING,
+        "reason": _Field.STRING,
+        "lifecycle": _Field.STRING,
     },
-    "usage.threshold_reached": {
-        "subscriptionId": "string",
-        "subscriberId": "string",
-        "limitId": "string",
-        "threshold": "string",
-        "windowStartMs": "number",
-        "windowEndMs": "number",
+    WebhookEventType.PAYMENT_SUCCEEDED: _PAYMENT_FIELDS,
+    WebhookEventType.PAYMENT_FAILED: _PAYMENT_FIELDS,
+    WebhookEventType.ENTITLEMENT_CHANGED: {
+        "compiledPlanId": _Field.STRING,
+        "lineageId": _Field.STRING_OR_NULL,
+        "status": _Field.STRING,
     },
-    "balance.low": _BALANCE_FIELDS,
-    "balance.exhausted": _BALANCE_FIELDS,
-    "customer.created": {"customerId": "string", "email": "string|null", "createdAt": "string"},
-    "customer.deleted": {"customerId": "string", "email": "string|null", "deletedAt": "string"},
-    "customer.member.added": {**_MEMBER_FIELDS, "addedAt": "string"},
-    "customer.member.updated": {**_MEMBER_FIELDS, "updatedAt": "string"},
-    "customer.member.removed": {**_MEMBER_FIELDS, "removedAt": "string"},
+    WebhookEventType.USAGE_THRESHOLD_REACHED: {
+        "subscriptionId": _Field.STRING,
+        "subscriberId": _Field.STRING,
+        "limitId": _Field.STRING,
+        "threshold": _Field.STRING,
+        "windowStartMs": _Field.NUMBER,
+        "windowEndMs": _Field.NUMBER,
+    },
+    WebhookEventType.BALANCE_LOW: _BALANCE_FIELDS,
+    WebhookEventType.BALANCE_EXHAUSTED: _BALANCE_FIELDS,
+    WebhookEventType.CUSTOMER_CREATED: {
+        "customerId": _Field.STRING,
+        "email": _Field.STRING_OR_NULL,
+        "createdAt": _Field.STRING,
+    },
+    WebhookEventType.CUSTOMER_DELETED: {
+        "customerId": _Field.STRING,
+        "email": _Field.STRING_OR_NULL,
+        "deletedAt": _Field.STRING,
+    },
+    WebhookEventType.CUSTOMER_MEMBER_ADDED: {**_MEMBER_FIELDS, "addedAt": _Field.STRING},
+    WebhookEventType.CUSTOMER_MEMBER_UPDATED: {**_MEMBER_FIELDS, "updatedAt": _Field.STRING},
+    WebhookEventType.CUSTOMER_MEMBER_REMOVED: {**_MEMBER_FIELDS, "removedAt": _Field.STRING},
 }
 
+
+_ENVIRONMENT_KINDS = frozenset(kind.value for kind in EnvironmentKind)
 
 DataT = TypeVar("DataT", bound=Mapping[str, Any])
 
@@ -112,7 +115,10 @@ class WebhookEvent(Generic[DataT]):
         id: The delivery id. It is the same on every retry and redelivery of
             one event: store it with the effect your handler writes, and skip
             an id you have already applied.
-        type: The event type, such as ``"subscription.created"``.
+        type: The event type, such as
+            :attr:`WebhookEventType.SUBSCRIPTION_CREATED`. A plain string
+            only for a type newer than this SDK, delivered to
+            :meth:`Client.on_unknown`.
         created_at: When the event happened, as an ISO-8601 string.
         business_id: The business the event belongs to.
         environment: The environment the event happened in.
@@ -121,7 +127,7 @@ class WebhookEvent(Generic[DataT]):
     """
 
     id: str
-    type: str
+    type: WebhookEventType | str
     created_at: str
     business_id: str
     environment: Environment
@@ -135,14 +141,14 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
 
 
-def _field_ok(kind: str, value: Any) -> bool:
-    if kind == "string":
+def _field_ok(kind: _Field, value: Any) -> bool:
+    if kind is _Field.STRING:
         return isinstance(value, str)
-    if kind == "number":
+    if kind is _Field.NUMBER:
         return _is_number(value)
-    if kind == "string|null":
+    if kind is _Field.STRING_OR_NULL:
         return value is None or isinstance(value, str)
-    if kind == "string[]":
+    if kind is _Field.STRINGS:
         return isinstance(value, list) and all(isinstance(item, str) for item in value)
     return value is None or _is_number(value)
 
@@ -161,9 +167,10 @@ def parse_label(raw: Any) -> Environment | None:
         not (identifier is None or isinstance(identifier, str))
         or not (isinstance(slug, str) and slug)
         or not (isinstance(name, str) and name)
-        or kind not in ("production", "preview")
+        or not isinstance(kind, str)
+        or kind not in _ENVIRONMENT_KINDS
         or not (branch is None or isinstance(branch, str))
-        or (kind == "production") != (identifier is None)
+        or (kind == EnvironmentKind.PRODUCTION) != (identifier is None)
     ):
         return None
     return Environment(

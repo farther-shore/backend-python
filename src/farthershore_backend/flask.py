@@ -3,15 +3,16 @@
 Register the extension, then ask for the caller in a view::
 
     from flask import Flask
-    from farthershore_backend import Client
-    from farthershore_backend.flask import FartherShore, require_principal
+    from farthershore_backend import Client, require_principal
+    from farthershore_backend.flask import FartherShore, get_context
 
+    fs = Client()
     app = Flask(__name__)
-    FartherShore(app, Client())
+    FartherShore(app, client=fs)
 
     @app.post("/v1/widgets")
     def create_widget():
-        fs = require_principal(permission="widgets:write")
+        caller = require_principal(get_context(), permission="widgets:write")
         ...
 """
 
@@ -20,9 +21,13 @@ from __future__ import annotations
 from flask import Flask, Response, request
 
 from . import Client, Context, FartherShoreError, adapter, wsgi
-from . import require_principal as _require_principal
 
-__all__ = ["FartherShore", "get_context", "require_principal", "routes"]
+__all__ = ["FartherShore", "get_context", "routes"]
+
+_GET = "GET"
+_HEAD = "HEAD"
+_OPTIONS = "OPTIONS"
+_STATIC = "static"
 
 
 class FartherShore:
@@ -37,56 +42,51 @@ class FartherShore:
     Args:
         app: The app to protect. Omit it and call :meth:`init_app` later when
             using an application factory.
-        client: The client to verify with. Defaults to ``Client()``, which
-            reads ``FS_SECRET_KEY``.
+        client: The client to verify with.
     """
 
-    def __init__(self, app: Flask | None = None, client: Client | None = None) -> None:
+    def __init__(self, app: Flask | None = None, *, client: Client) -> None:
         self.client = client
         if app is not None:
             self.init_app(app)
 
-    def init_app(self, app: Flask, client: Client | None = None) -> None:
+    def init_app(self, app: Flask) -> None:
         """Protect an app. Use this with an application factory."""
-        self.client = client or self.client or Client()
         app.wsgi_app = wsgi.FartherShoreMiddleware(  # type: ignore[method-assign]
             app.wsgi_app, self.client
         )
-        app.extensions["farthershore"] = self
+        app.extensions[adapter.CONTEXT_KEY] = self
         app.register_error_handler(FartherShoreError, _refuse)
 
 
 def _refuse(error: FartherShoreError) -> Response:
+    if not adapter.answers(error):
+        # Not an answer to the request: Flask handles it like any exception.
+        raise error
     status, body = adapter.refusal(error)
     return Response(body, status=status, content_type=adapter.JSON_CONTENT_TYPE)
 
 
 def get_context() -> Context | None:
-    """Return the verified request being handled, or ``None``."""
-    return wsgi.get_context(request.environ)
+    """Return the verified request being handled, or ``None``.
 
-
-def require_principal(*, permission: str | None = None) -> Context:
-    """Return the verified request being handled, requiring a caller.
-
-    Raises:
-        FartherShoreError: The request has no caller, or the caller lacks
-            ``permission``. The extension answers it with the right status.
+    Pass it to :func:`farthershore_backend.require_principal` to require a
+    caller.
     """
-    return _require_principal(get_context(), permission=permission)
+    return wsgi.get_context(request.environ)
 
 
 def routes(app: Flask) -> list[tuple[str, str]]:
     """List the routes a Flask app serves, for :meth:`Client.ready`."""
     found: list[tuple[str, str]] = []
     for rule in app.url_map.iter_rules():
-        if rule.endpoint == "static":
+        if rule.endpoint == _STATIC:
             continue
         names = set(rule.methods or ())
-        if "GET" in names:
-            names.discard("HEAD")
+        if _GET in names:
+            names.discard(_HEAD)
         if getattr(rule, "provide_automatic_options", True) is not False:
-            names.discard("OPTIONS")
+            names.discard(_OPTIONS)
         path = adapter.route_path(rule.rule, angle_brackets=True)
         found.extend((name, path) for name in sorted(names))
     return found

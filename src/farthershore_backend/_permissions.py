@@ -9,17 +9,15 @@ with no permission set holds no permission, whether or not it carries a caller.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING
 
-from ._claims import Subject, SubjectKind, Via
-from ._errors import Code, FartherShoreError
-from ._values import Value
-
-if TYPE_CHECKING:
-    from ._context import Context
+from . import _names
+from ._claims import Subject
+from ._context import CallerContext, Context
+from ._errors import FartherShoreError
+from ._vocabulary import CredentialKind, ErrorCode, MemberVia, SubjectKind
 
 _WILDCARD = "*"
-READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+READ_METHODS = frozenset({_names.METHOD_GET, _names.METHOD_HEAD, _names.METHOD_OPTIONS})
 """The methods :func:`route_permission` treats as reads."""
 
 
@@ -35,7 +33,9 @@ def permission_satisfies(required: str, granted: Iterable[str]) -> bool:
     """
     if isinstance(granted, (str, bytes)):
         raise TypeError("granted must be a collection of permissions, not one string")
-    grants = granted if isinstance(granted, (tuple, list, set, frozenset)) else tuple(granted)
+    grants: Iterable[str] = granted
+    if not isinstance(granted, (tuple, list, set, frozenset)):
+        grants = tuple(granted)
     if _WILDCARD in grants or required in grants:
         return True
     index = required.find(":")
@@ -60,7 +60,9 @@ def route_permission(subject: str, method: str) -> str:
     ``"<subject>:read"`` for GET, HEAD and OPTIONS, and ``"<subject>:write"``
     for everything else.
     """
-    return f"{subject}:read" if method.upper() in READ_METHODS else f"{subject}:write"
+    if method.upper() in READ_METHODS:
+        return f"{subject}:read"
+    return f"{subject}:write"
 
 
 def has_permission(context: Context | None, key: str) -> bool:
@@ -79,18 +81,23 @@ def require_permission(context: Context | None, key: str) -> None:
     """Raise ``permission_denied`` (403) unless the caller holds the permission."""
     if not has_permission(context, key):
         raise FartherShoreError(
-            Code.PERMISSION_DENIED,
+            ErrorCode.PERMISSION_DENIED,
             f"missing required permission: {key}",
-            status=403,
             required_permission=key,
         )
 
 
-def require_principal(context: Context | None, *, permission: str | None = None) -> Context:
-    """Assert that a request was verified and carries a caller.
+def require_principal(context: Context | None, *, permission: str | None = None) -> CallerContext:
+    """Return the verified request, refusing one without a caller.
 
-    Returns the context. After it succeeds, ``context.principal`` is not
-    ``None``.
+    Every framework integration uses this one function. The result is the
+    same context, typed so that ``principal`` and ``signed_context`` are
+    never ``None``.
+
+    Args:
+        context: The verified request, from the integration's
+            ``get_context``.
+        permission: A permission the caller must also hold.
 
     Raises:
         FartherShoreError: ``context_unverified`` (401) when ``context`` is
@@ -101,22 +108,14 @@ def require_principal(context: Context | None, *, permission: str | None = None)
     """
     if context is None:
         raise FartherShoreError(
-            Code.CONTEXT_UNVERIFIED,
+            ErrorCode.CONTEXT_UNVERIFIED,
             "no verified context on this request: the verifying middleware is not "
             "mounted before this handler",
-            status=401,
         )
-    if context.principal is None:
+    if not isinstance(context, CallerContext):
         raise FartherShoreError(
-            Code.PRINCIPAL_REQUIRED,
+            ErrorCode.PRINCIPAL_REQUIRED,
             "the request is verified but carries no caller identity",
-            status=401,
-        )
-    if context.signed_context is None:
-        raise FartherShoreError(
-            Code.CONTEXT_UNVERIFIED,
-            "the request carries a principal without its signed source claims",
-            status=401,
         )
     if permission:
         require_permission(context, permission)
@@ -138,9 +137,8 @@ def require_member(context: Context | None) -> Subject:
         or context.principal.subject.kind is not SubjectKind.MEMBER
     ):
         raise FartherShoreError(
-            Code.MEMBER_SUBJECT_REQUIRED,
+            ErrorCode.MEMBER_SUBJECT_REQUIRED,
             "this operation requires a member subject (a user session or a personal key)",
-            status=403,
         )
     return context.principal.subject
 
@@ -158,20 +156,10 @@ def require_service(context: Context | None) -> Subject:
         or context.principal.subject.kind is not SubjectKind.SERVICE
     ):
         raise FartherShoreError(
-            Code.SERVICE_SUBJECT_REQUIRED,
+            ErrorCode.SERVICE_SUBJECT_REQUIRED,
             "this operation requires a service subject (an org-owned service-account key)",
-            status=403,
         )
     return context.principal.subject
-
-
-class CredentialKind(Value):
-    """How a caller authenticated."""
-
-    PORTAL_SESSION = "portal_session"
-    """A member signed in to the portal."""
-    API_KEY = "api_key"
-    """A member's personal key, or any service account key."""
 
 
 def credential_kind(context: Context | None) -> CredentialKind | None:
@@ -179,7 +167,7 @@ def credential_kind(context: Context | None) -> CredentialKind | None:
     if context is None or context.principal is None:
         return None
     subject = context.principal.subject
-    if subject.kind is SubjectKind.MEMBER and subject.via is Via.SESSION:
+    if subject.kind is SubjectKind.MEMBER and subject.via is MemberVia.SESSION:
         return CredentialKind.PORTAL_SESSION
     return CredentialKind.API_KEY
 

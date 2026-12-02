@@ -5,7 +5,8 @@ Wrap the app once, around every route the gateway calls::
     from farthershore_backend import Client
     from farthershore_backend.asgi import FartherShoreMiddleware, get_context
 
-    app = FartherShoreMiddleware(app, Client())
+    fs = Client()
+    app = FartherShoreMiddleware(app, client=fs)
 """
 
 from __future__ import annotations
@@ -14,7 +15,15 @@ from collections.abc import Awaitable, Callable, MutableMapping
 from typing import Any
 from urllib.parse import quote
 
-from . import MAX_BODY_BYTES, Client, Context, FartherShoreError, Request, adapter, body_hash_exempt
+from . import (
+    MAX_BODY_BYTES,
+    Client,
+    Context,
+    FartherShoreError,
+    IncomingRequest,
+    adapter,
+    body_hash_exempt,
+)
 
 __all__ = ["FartherShoreMiddleware", "get_context", "routes"]
 
@@ -25,7 +34,22 @@ Send = Callable[[Message], Awaitable[None]]
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 
-_PLATFORM_PREFIX = b"x-fs-"
+_PLATFORM_PREFIX = adapter.PLATFORM_HEADER_PREFIX.encode()
+_GET = "GET"
+_POST = "POST"
+_HEAD = "HEAD"
+# ASGI scope and message names.
+_HTTP = "http"
+_WEBSOCKET = "websocket"
+_TYPE = "type"
+_STATE = "state"
+_REQUEST = "http.request"
+_DISCONNECT = "http.disconnect"
+_RESPONSE_START = "http.response.start"
+_RESPONSE_BODY = "http.response.body"
+_WEBSOCKET_CLOSE = "websocket.close"
+# The close code for a refused WebSocket handshake: policy violation.
+_POLICY_VIOLATION = 1008
 
 
 class _ClientGone(Exception):
@@ -41,9 +65,15 @@ def get_context(scope: Any) -> Context | None:
     no caller.
     """
     scope = getattr(scope, "scope", scope)
-    state = scope.get("state") if isinstance(scope, MutableMapping) else None
-    context = state.get(adapter.CONTEXT_KEY) if isinstance(state, MutableMapping) else None
-    return context if isinstance(context, Context) else None
+    if not isinstance(scope, MutableMapping):
+        return None
+    state = scope.get(_STATE)
+    if not isinstance(state, MutableMapping):
+        return None
+    context = state.get(adapter.CONTEXT_KEY)
+    if isinstance(context, Context):
+        return context
+    return None
 
 
 def routes(app: Any) -> list[tuple[str, str]]:
@@ -64,8 +94,8 @@ def routes(app: Any) -> list[tuple[str, str]]:
                 if not getattr(route, "include_in_schema", True):
                     continue
                 names = set(methods)
-                if "GET" in names:
-                    names.discard("HEAD")
+                if _GET in names:
+                    names.discard(_HEAD)
                 found.extend((name, adapter.route_path(prefix + path)) for name in sorted(names))
             else:
                 walk(getattr(route, "routes", None), prefix + path)
@@ -80,7 +110,10 @@ def _text(value: bytes) -> str:
 
 def _target(scope: Scope) -> tuple[str, str]:
     raw_path = scope.get("raw_path")
-    path = _text(raw_path) if raw_path else quote(scope.get("path", "/"), safe="/!$&'()*+,;=:@")
+    if raw_path:
+        path = _text(raw_path)
+    else:
+        path = quote(scope.get("path", "/"), safe="/!$&'()*+,;=:@")
     # Some servers leave the query on raw_path.
     return path.split("?", 1)[0], _text(scope.get("query_string") or b"")
 
@@ -100,7 +133,7 @@ async def _read_body(receive: Receive, limit: int) -> bytes | None:
     total = 0
     while True:
         message = await receive()
-        if message["type"] == "http.disconnect":
+        if message[_TYPE] == _DISCONNECT:
             raise _ClientGone
         chunk = message.get("body") or b""
         total += len(chunk)
@@ -116,9 +149,9 @@ async def _signed_body(headers: dict[str, str], receive: Receive) -> tuple[bytes
     # An unsigned request is refused before any of its body is read.
     if not headers.get(adapter.SIGNATURE_HEADER):
         return None, False
-    if body_hash_exempt(headers.get("content-type")):
+    if body_hash_exempt(headers.get(adapter.CONTENT_TYPE_HEADER)):
         return None, True
-    declared = adapter.declared_length(headers.get("content-length"))
+    declared = adapter.declared_length(headers.get(adapter.CONTENT_LENGTH_HEADER))
     if declared is not None and declared > MAX_BODY_BYTES:
         raise adapter.too_large()
     body = await _read_body(receive, MAX_BODY_BYTES)
@@ -130,16 +163,16 @@ async def _signed_body(headers: dict[str, str], receive: Receive) -> tuple[bytes
 async def _respond(send: Send, status: int, body: bytes, headers: dict[str, str]) -> None:
     await send(
         {
-            "type": "http.response.start",
+            _TYPE: _RESPONSE_START,
             "status": status,
             "headers": [
-                (b"content-type", adapter.JSON_CONTENT_TYPE.encode()),
-                (b"content-length", str(len(body)).encode()),
+                (adapter.CONTENT_TYPE_HEADER.encode(), adapter.JSON_CONTENT_TYPE.encode()),
+                (adapter.CONTENT_LENGTH_HEADER.encode(), str(len(body)).encode()),
                 *((name.lower().encode(), value.encode()) for name, value in headers.items()),
             ],
         }
     )
-    await send({"type": "http.response.body", "body": body})
+    await send({_TYPE: _RESPONSE_BODY, "body": body})
 
 
 class FartherShoreMiddleware:
@@ -165,21 +198,20 @@ class FartherShoreMiddleware:
 
     Args:
         app: The ASGI app to protect.
-        client: The client to verify with. Defaults to ``Client()``, which
-            reads ``FS_SECRET_KEY``.
+        client: The client to verify with.
     """
 
-    def __init__(self, app: ASGIApp, client: Client | None = None) -> None:
+    def __init__(self, app: ASGIApp, client: Client) -> None:
         self.app = app
-        self.client = client if client is not None else Client()
+        self.client = client
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Handle one connection as an ASGI application."""
-        if scope["type"] not in ("http", "websocket") or get_context(scope) is not None:
+        if scope[_TYPE] not in (_HTTP, _WEBSOCKET) or get_context(scope) is not None:
             await self.app(scope, receive, send)
             return
         try:
-            if scope["type"] == "websocket":
+            if scope[_TYPE] == _WEBSOCKET:
                 await self._websocket(scope, receive, send)
             else:
                 await self._http(scope, receive, send)
@@ -197,7 +229,7 @@ class FartherShoreMiddleware:
         try:
             body, exempt = await _signed_body(headers, receive)
             context = await self.client.verify_request_async(
-                Request(
+                IncomingRequest(
                     method=scope["method"],
                     path=path,
                     raw_query=query,
@@ -217,11 +249,11 @@ class FartherShoreMiddleware:
             nonlocal replayed
             if not replayed:
                 replayed = True
-                return {"type": "http.request", "body": body, "more_body": False}
+                return {_TYPE: _REQUEST, "body": body, "more_body": False}
             return await receive()
 
         async def send_with_usage(message: Message) -> None:
-            if message["type"] == "http.response.start":
+            if message[_TYPE] == _RESPONSE_START:
                 usage = state.start()
                 if usage:
                     kept = [
@@ -236,7 +268,8 @@ class FartherShoreMiddleware:
         try:
             await self.app(_verified_scope(scope, context), receive_again, send_with_usage)
         except FartherShoreError as error:
-            if not state.is_open():
+            if not state.is_open() or not adapter.answers(error):
+                _abandon(state, context)
                 raise
             # Usage the handler reported before refusing rides the refusal.
             await _respond(send, *adapter.refusal(error), state.start())
@@ -252,10 +285,10 @@ class FartherShoreMiddleware:
         path, query = _target(scope)
         try:
             context = await self.client.verify_request_async(
-                Request(method="GET", path=path, raw_query=query, headers=_headers(scope))
+                IncomingRequest(method=_GET, path=path, raw_query=query, headers=_headers(scope))
             )
         except FartherShoreError:
-            await send({"type": "websocket.close", "code": 1008})
+            await send({_TYPE: _WEBSOCKET_CLOSE, "code": _POLICY_VIOLATION})
             return
         try:
             await self.app(_verified_scope(scope, context), receive, send)
@@ -266,14 +299,14 @@ class FartherShoreMiddleware:
         self, scope: Scope, receive: Receive, send: Send, headers: dict[str, str]
     ) -> None:
         body: bytes | None = b""
-        if scope["method"] == "POST":
-            declared = adapter.declared_length(headers.get("content-length"))
+        if scope["method"] == _POST:
+            declared = adapter.declared_length(headers.get(adapter.CONTENT_LENGTH_HEADER))
             if declared is not None and declared > adapter.WEBHOOK_MAX_BODY_BYTES:
                 body = None
             else:
                 body = await _read_body(receive, adapter.WEBHOOK_MAX_BODY_BYTES)
         if body is None:
-            await _respond(send, 413, adapter.json_body({"error": "payload_too_large"}), {})
+            await _respond(send, *adapter.payload_too_large(), {})
             return
         response = await self.client.handle_webhook_async(scope["method"], headers, body)
         await _respond(
@@ -295,5 +328,5 @@ def _verified_scope(scope: Scope, context: Context) -> Scope:
         for header in scope.get("headers") or ()
         if header[0][:5].lower().replace(b"_", b"-") != _PLATFORM_PREFIX
     ]
-    verified["state"] = {**(scope.get("state") or {}), adapter.CONTEXT_KEY: context}
+    verified[_STATE] = {**(scope.get(_STATE) or {}), adapter.CONTEXT_KEY: context}
     return verified

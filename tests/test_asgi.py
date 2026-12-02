@@ -9,11 +9,12 @@ import pytest
 from conftest import CALLER, Platform
 from farthershore_backend import (
     MAX_BODY_BYTES,
-    Client,
-    EventType,
+    ErrorCode,
     FartherShoreError,
+    Transport,
     Usage,
     WebhookEvent,
+    WebhookEventType,
     require_principal,
 )
 from farthershore_backend.asgi import FartherShoreMiddleware, get_context
@@ -23,7 +24,9 @@ class Exchange:
     """Drives one ASGI request and records what the app and the client saw."""
 
     def __init__(self, messages: list[dict[str, Any]] | None = None) -> None:
-        self.inbound = list(messages if messages is not None else body_messages(b""))
+        if messages is None:
+            messages = body_messages(b"")
+        self.inbound = list(messages)
         self.received = 0
         self.sent: list[dict[str, Any]] = []
 
@@ -64,7 +67,9 @@ def scope(
     **sign: Any,
 ) -> dict[str, Any]:
     path, _, query = target.partition("?")
-    headers = platform.sign(method, target, body=body, **sign) if signed else {}
+    headers: dict[str, str] = {}
+    if signed:
+        headers = platform.sign(method, target, body=body, **sign)
     headers.update(extra or {})
     return {
         "type": "http",
@@ -112,7 +117,7 @@ def test_the_app_reads_the_body_again_and_then_sees_the_disconnect(platform: Pla
 def test_an_unsigned_request_is_refused_before_its_body_is_read(platform: Platform) -> None:
     exchange = Exchange(body_messages(b"x" * 100))
     run(FartherShoreMiddleware(ok, platform.client()), scope(platform, signed=False), exchange)
-    assert (exchange.status, exchange.json) == (401, {"error": "missing_signature"})
+    assert (exchange.status, exchange.json) == (401, {"error": ErrorCode.MISSING_SIGNATURE})
     assert exchange.headers["content-type"] == "application/json; charset=utf-8"
     assert exchange.received == 0
     assert platform.calls == []
@@ -124,7 +129,7 @@ def test_a_declared_length_over_the_ceiling_is_refused_without_reading(
     exchange = Exchange(body_messages(b"x"))
     request = scope(platform, extra={"content-length": str(MAX_BODY_BYTES + 1)})
     run(FartherShoreMiddleware(ok, platform.client()), request, exchange)
-    assert (exchange.status, exchange.json) == (413, {"error": "body_too_large"})
+    assert (exchange.status, exchange.json) == (413, {"error": ErrorCode.BODY_TOO_LARGE})
     assert exchange.received == 0
 
 
@@ -132,7 +137,7 @@ def test_reading_stops_once_a_streamed_body_passes_the_ceiling(platform: Platfor
     megabyte = b"x" * (1024 * 1024)
     exchange = Exchange(body_messages(*[megabyte] * 20))
     run(FartherShoreMiddleware(ok, platform.client()), scope(platform), exchange)
-    assert (exchange.status, exchange.json) == (413, {"error": "body_too_large"})
+    assert (exchange.status, exchange.json) == (413, {"error": ErrorCode.BODY_TOO_LARGE})
     assert exchange.received == 11
 
 
@@ -184,7 +189,7 @@ def test_the_handler_sees_the_context_and_no_platform_headers(platform: Platform
 
 def test_usage_headers_replace_any_the_app_set_itself(platform: Platform) -> None:
     async def app(scope: Any, receive: Any, send: Any) -> None:
-        require_principal(get_context(scope)).report(Usage("calls", {"calls": 1}))
+        require_principal(get_context(scope)).report(Usage(meter="calls", values={"calls": 1}))
         await send(
             {
                 "type": "http.response.start",
@@ -210,7 +215,7 @@ def test_an_error_raised_before_the_response_is_answered(platform: Platform) -> 
     exchange = run(
         FartherShoreMiddleware(app, platform.client()), scope(platform, caller=CALLER), Exchange()
     )
-    assert (exchange.status, exchange.json) == (403, {"error": "permission_denied"})
+    assert (exchange.status, exchange.json) == (403, {"error": ErrorCode.PERMISSION_DENIED})
 
 
 def test_an_error_raised_after_the_response_started_propagates(platform: Platform) -> None:
@@ -230,7 +235,7 @@ def test_other_errors_propagate_and_the_meter_is_still_settled(platform: Platfor
     client = platform.client()
 
     async def app(scope: Any, receive: Any, send: Any) -> None:
-        get_context(scope).meter_stream().add(Usage("tokens", {"output_tokens": 3}))
+        get_context(scope).meter_stream().add(Usage(meter="tokens", values={"output_tokens": 3}))
         await send({"type": "http.response.start", "status": 200, "headers": []})
         raise RuntimeError("boom")
 
@@ -245,7 +250,7 @@ def test_a_cancelled_request_still_settles_its_meter(platform: Platform) -> None
     started = asyncio.Event()
 
     async def app(scope: Any, receive: Any, send: Any) -> None:
-        get_context(scope).meter_stream().add(Usage("tokens", {"output_tokens": 4}))
+        get_context(scope).meter_stream().add(Usage(meter="tokens", values={"output_tokens": 4}))
         await send({"type": "http.response.start", "status": 200, "headers": []})
         started.set()
         await asyncio.Event().wait()
@@ -283,7 +288,7 @@ def test_the_path_is_taken_as_sent(platform: Platform) -> None:
     decoded = scope(platform, "GET", "/v1/files/a%2Fb")
     decoded["raw_path"] = b"/v1/files/a/b"
     refused = run(FartherShoreMiddleware(ok, platform.client()), decoded, Exchange())
-    assert refused.json == {"error": "bad_signature"}
+    assert refused.json == {"error": ErrorCode.BAD_SIGNATURE}
 
 
 def test_the_first_of_a_repeated_header_is_used(platform: Platform) -> None:
@@ -293,7 +298,7 @@ def test_the_first_of_a_repeated_header_is_used(platform: Platform) -> None:
     request = scope(platform)
     request["headers"].insert(0, (b"X-FS-Signature", b"A" * 86))
     exchange = run(FartherShoreMiddleware(ok, platform.client()), request, Exchange())
-    assert exchange.json == {"error": "bad_signature"}
+    assert exchange.json == {"error": ErrorCode.BAD_SIGNATURE}
 
 
 def test_lifespan_and_already_verified_requests_pass_through(platform: Platform) -> None:
@@ -339,11 +344,13 @@ def test_webhooks_are_answered_by_the_middleware(platform: Platform) -> None:
     client = platform.client()
     received: list[WebhookEvent] = []
 
-    @client.on(EventType.SUBSCRIPTION_CREATED)
+    @client.on(WebhookEventType.SUBSCRIPTION_CREATED)
     async def handle(event: WebhookEvent) -> None:
         received.append(event)
 
-    delivery = platform.sign_webhook("subscription.created", {"subscriptionId": "sub_1"})
+    delivery = platform.sign_webhook(
+        WebhookEventType.SUBSCRIPTION_CREATED, {"subscriptionId": "sub_1"}
+    )
     request = scope(platform, "POST", "/_fs/webhooks", signed=False, extra=dict(delivery.headers))
     reached: list[str] = []
 
@@ -357,12 +364,12 @@ def test_webhooks_are_answered_by_the_middleware(platform: Platform) -> None:
 
     wrong = scope(platform, "GET", "/_fs/webhooks", signed=False)
     exchange = run(middleware, wrong, Exchange())
-    assert (exchange.status, exchange.json) == (405, {"error": "method_not_allowed"})
+    assert (exchange.status, exchange.json) == (405, {"error": ErrorCode.METHOD_NOT_ALLOWED})
     assert exchange.headers["allow"] == "POST"
 
     big = scope(platform, "POST", "/_fs/webhooks", signed=False)
     exchange = run(middleware, big, Exchange(body_messages(*[b"x" * 600_000] * 2)))
-    assert (exchange.status, exchange.json) == (413, {"error": "payload_too_large"})
+    assert (exchange.status, exchange.json) == (413, {"error": ErrorCode.PAYLOAD_TOO_LARGE})
     declared = scope(
         platform, "POST", "/_fs/webhooks", signed=False, extra={"content-length": "9999999"}
     )
@@ -375,7 +382,7 @@ def test_a_sync_webhook_handler_runs_off_the_event_loop(platform: Platform) -> N
     client = platform.client()
     loops: list[bool] = []
 
-    @client.on(EventType.SUBSCRIPTION_CREATED)
+    @client.on(WebhookEventType.SUBSCRIPTION_CREATED)
     def handle(event: WebhookEvent) -> None:
         try:
             asyncio.get_running_loop()
@@ -383,7 +390,7 @@ def test_a_sync_webhook_handler_runs_off_the_event_loop(platform: Platform) -> N
         except RuntimeError:
             loops.append(False)
 
-    delivery = platform.sign_webhook("subscription.created", {})
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
     response = asyncio.run(client.handle_webhook_async("POST", delivery.headers, delivery.body))
     assert response.status == 200
     assert loops == [False]
@@ -415,7 +422,9 @@ def test_a_warm_client_verifies_without_leaving_the_event_loop(
         reporter = first._reporter
         submit = reporter.submit
         monkeypatch.setattr(reporter, "submit", lambda work: hops.append("report") or submit(work))
-        assert (await first.report_async(Usage("calls", {"calls": 1}))).transport == "post_stream"
+        assert (
+            await first.report_async(Usage(meter="calls", values={"calls": 1}))
+        ).transport == Transport.POST_STREAM
         assert hops == ["report"]
 
     asyncio.run(main())
@@ -429,7 +438,7 @@ def test_concurrent_first_requests_share_one_load(platform: Platform) -> None:
         time.sleep(0.05)
         return platform.transport(request)
 
-    client = platform.client(transport=slow)
+    client = platform.client(http_client=slow)
 
     threads: list[int] = []
 
@@ -466,7 +475,7 @@ def test_a_repeated_request_id_is_accepted_once_under_concurrency(platform: Plat
     results = asyncio.run(main())
     refused = [r for r in results if isinstance(r, FartherShoreError)]
     assert len(results) - len(refused) == 1
-    assert {error.code for error in refused} == {"replayed_nonce"}
+    assert {error.code for error in refused} == {ErrorCode.REPLAYED_NONCE}
 
 
 def test_a_large_body_is_hashed_off_the_event_loop(
@@ -549,7 +558,7 @@ def test_an_async_replay_store_is_awaited(platform: Platform) -> None:
         await client.verify_request_async(request)
         with pytest.raises(FartherShoreError) as replay:
             await client.verify_request_async(request)
-        assert replay.value.code == "replayed_nonce"
+        assert replay.value.code == ErrorCode.REPLAYED_NONCE
 
     asyncio.run(main())
     with pytest.raises(TypeError):
@@ -582,7 +591,7 @@ def test_async_lifecycle(platform: Platform) -> None:
 
 
 def test_stream_meter_end_async(platform: Platform) -> None:
-    from farthershore_backend import Request
+    from farthershore_backend import IncomingRequest
     from farthershore_backend.adapter import ResponseState
 
     client = platform.client()
@@ -592,22 +601,24 @@ def test_stream_meter_end_async(platform: Platform) -> None:
             state = ResponseState()
             signed = platform.request(caller=CALLER)
             context = await client.verify_request_async(
-                Request(
+                IncomingRequest(
                     method=signed.method, path=signed.path, headers=signed.headers, response=state
                 )
             )
             meter = context.meter_stream()
-            meter.add(Usage("tokens", {"output_tokens": 2}))
+            meter.add(Usage(meter="tokens", values={"output_tokens": 2}))
+            expected = Transport.RESPONSE_HEADERS
             if started:
                 state.start()
+                expected = Transport.POST_STREAM
             result = await meter.end_async()
-            assert result.transport == ("post_stream" if started else "in_band")
+            assert result.transport is expected
             assert (await meter.abort_async()) == result
 
     asyncio.run(main())
     assert len(platform.reports) == 1
 
 
-def test_client_default_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("FS_SECRET_KEY", "fsrt_test_env")
-    assert isinstance(FartherShoreMiddleware(ok).client, Client)
+def test_the_middleware_takes_the_client_explicitly() -> None:
+    with pytest.raises(TypeError):
+        FartherShoreMiddleware(ok)  # type: ignore[call-arg]

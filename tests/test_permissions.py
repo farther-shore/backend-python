@@ -5,6 +5,7 @@ import pytest
 from conftest import CALLER, Platform, load
 from farthershore_backend import (
     Client,
+    ErrorCode,
     FartherShoreError,
     credential_kind,
     has_permission,
@@ -58,12 +59,12 @@ def test_checks_fail_closed_without_a_context() -> None:
     assert has_permission(None, "a:read") is False
     with pytest.raises(FartherShoreError) as refused:
         require_permission(None, "a:read")
-    assert (refused.value.code, refused.value.status) == ("permission_denied", 403)
+    assert (refused.value.code, refused.value.status) == (ErrorCode.PERMISSION_DENIED, 403)
     assert refused.value.required_permission == "a:read"
-    assert refused.value.to_response() == (403, {"error": "permission_denied"})
+    assert refused.value.to_response() == (403, {"error": ErrorCode.PERMISSION_DENIED})
     with pytest.raises(FartherShoreError) as unverified:
         require_principal(None)
-    assert (unverified.value.code, unverified.value.status) == ("context_unverified", 401)
+    assert (unverified.value.code, unverified.value.status) == (ErrorCode.CONTEXT_UNVERIFIED, 401)
     assert credential_kind(None) is None
 
 
@@ -75,7 +76,7 @@ def test_a_request_without_a_permission_set_holds_none(
     assert has_permission(no_caller, "*") is False
     with pytest.raises(FartherShoreError) as refused:
         require_principal(no_caller)
-    assert (refused.value.code, refused.value.status) == ("principal_required", 401)
+    assert (refused.value.code, refused.value.status) == (ErrorCode.PRINCIPAL_REQUIRED, 401)
 
 
 def test_require_principal_and_permission(platform: Platform, client: Client, clock) -> None:
@@ -86,7 +87,7 @@ def test_require_principal_and_permission(platform: Platform, client: Client, cl
     assert not has_permission(context, "reports:write")
     with pytest.raises(FartherShoreError) as denied:
         require_principal(context, permission="admin:write")
-    assert (denied.value.code, denied.value.status) == ("permission_denied", 403)
+    assert (denied.value.code, denied.value.status) == (ErrorCode.PERMISSION_DENIED, 403)
 
 
 def test_unassigned_product_permissions_also_grant(
@@ -106,7 +107,7 @@ def test_member_and_service_subjects(platform: Platform, client: Client, clock) 
     assert credential_kind(session) == "portal_session"
     with pytest.raises(FartherShoreError) as wrong:
         require_service(session)
-    assert (wrong.value.code, wrong.value.status) == ("service_subject_required", 403)
+    assert (wrong.value.code, wrong.value.status) == (ErrorCode.SERVICE_SUBJECT_REQUIRED, 403)
 
     account = client.verify_request(
         platform.request(caller=service("org-1", "sa_1", "key_1"), clock=clock)
@@ -116,6 +117,6 @@ def test_member_and_service_subjects(platform: Platform, client: Client, clock) 
     assert credential_kind(account) == "api_key"
     with pytest.raises(FartherShoreError) as wrong:
         require_member(account)
-    assert (wrong.value.code, wrong.value.status) == ("member_subject_required", 403)
+    assert (wrong.value.code, wrong.value.status) == (ErrorCode.MEMBER_SUBJECT_REQUIRED, 403)
     with pytest.raises(FartherShoreError):
         require_member(None)

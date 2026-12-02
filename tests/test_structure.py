@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import importlib
 import importlib.metadata
+import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,34 +22,56 @@ MAX_LINES = 650
 CORE = {
     "_version": set(),
     "_values": set(),
-    "_errors": {"_values"},
+    "_vocabulary": {"_values"},
+    "_names": set(),
+    "_errors": {"_names", "_vocabulary"},
     "_wire": set(),
     "_http": set(),
-    "_status": {"_values"},
+    "_status": {"_vocabulary"},
     "_routes": set(),
-    "_webhook_signing": {"_values"},
-    "_claims": {"_wire", "_values"},
+    "_environments": {"_errors"},
+    "_options": {"_wire", "_errors", "_vocabulary"},
+    "_webhook_signing": {"_names", "_errors", "_vocabulary"},
+    "_webhook_store": {"_vocabulary"},
+    "_claims": {"_wire", "_vocabulary"},
     "_nonce": {"_wire"},
-    "_usage": {"_wire", "_errors"},
-    "_environments": set(),
-    "_platform": {"_wire", "_errors", "_http", "_environments", "_values"},
-    "_webhook_events": {"_platform", "_values"},
-    "_permissions": {"_claims", "_errors", "_context", "_values"},
+    "_usage": {"_names", "_wire", "_errors", "_vocabulary"},
+    "_platform": {"_names", "_wire", "_errors", "_http", "_environments", "_vocabulary"},
+    "_webhook_events": {"_platform", "_vocabulary"},
     "_context": {"_claims", "_platform", "_usage"},
-    "_verify": {"_wire", "_claims", "_errors", "_nonce", "_platform", "_usage"},
-    "_delivery": {"_wire", "_errors", "_http", "_platform", "_usage", "_context"},
+    "_permissions": {"_names", "_claims", "_errors", "_context", "_vocabulary"},
+    "_verify": {
+        "_names",
+        "_wire",
+        "_claims",
+        "_errors",
+        "_nonce",
+        "_platform",
+        "_usage",
+        "_vocabulary",
+    },
+    "_delivery": {"_names", "_wire", "_errors", "_http", "_platform", "_usage", "_context"},
     "_webhooks": {
+        "_names",
         "_wire",
         "_errors",
         "_http",
         "_platform",
+        "_vocabulary",
         "_webhook_events",
         "_webhook_signing",
-        "_values",
+        "_webhook_store",
     },
-    "webhooks": {"_webhooks"},
-    "_handlers": {"_webhook_events", "_webhooks", "webhooks"},
+    "webhooks": {
+        "_errors",
+        "_vocabulary",
+        "_webhook_events",
+        "_webhook_signing",
+        "_webhook_store",
+    },
+    "_handlers": {"_vocabulary", "_webhook_events", "_webhooks", "webhooks"},
     "_client": {
+        "_names",
         "_verify",
         "_wire",
         "_claims",
@@ -57,18 +81,29 @@ CORE = {
         "_errors",
         "_http",
         "_nonce",
+        "_options",
         "_platform",
         "_routes",
         "_status",
         "_usage",
         "_version",
+        "_vocabulary",
         "_handlers",
+        "_webhook_store",
         "_webhooks",
     },
-    "adapter": {"_routes", "_wire", "_errors", "_webhooks"},
-    "testing": {"_webhooks", "_wire", "_client", "_http", "_platform", "_webhook_events"},
+    "adapter": {"_names", "_routes", "_wire", "_errors", "_vocabulary", "_webhooks"},
+    "testing": {
+        "_names",
+        "_webhook_signing",
+        "_wire",
+        "_client",
+        "_http",
+        "_platform",
+        "_vocabulary",
+    },
 }
-CORE["__init__"] = set(CORE) - {"__init__", "adapter", "testing", "webhooks"}
+CORE["__init__"] = set(CORE) - {"__init__", "_names", "_options", "adapter", "testing", "webhooks"}
 
 # Framework adapters are built on the public API alone: the package's exported
 # names, the adapter toolkit, and the two protocol-level middlewares.
@@ -136,9 +171,7 @@ def test_adapters_are_built_on_the_public_api(name: str) -> None:
 
 
 def test_the_core_dependency_table_has_no_cycles() -> None:
-    graph = {
-        name: deps - {"_context"} if name == "_permissions" else deps for name, deps in CORE.items()
-    }
+    graph = CORE
     done: set[str] = set()
 
     def visit(name: str, path: tuple[str, ...]) -> None:
@@ -248,8 +281,12 @@ def test_every_public_name_exists_and_is_documented(module: str) -> None:
             and getattr(value, "__module__", "").startswith(PACKAGE)
         ):
             assert value.__doc__, f"{module}.{name} has no docstring"
-            for attribute, member in vars(value).items() if isinstance(value, type) else ():
-                documented = member.fget if isinstance(member, property) else member
+            if not isinstance(value, type):
+                continue
+            for attribute, member in vars(value).items():
+                documented = member
+                if isinstance(member, property):
+                    documented = member.fget
                 if not attribute.startswith("_") and callable(documented):
                     assert documented.__doc__, f"{module}.{name}.{attribute} has no docstring"
 
@@ -270,7 +307,7 @@ def test_fixed_sets_of_values_are_typed_not_spelled(path: Path) -> None:
             assert spelled == [], f"{path.name}:{node.lineno} spells {ast.unparse(node)}"
 
 
-def test_the_sdk_reads_only_its_two_environment_variables() -> None:
+def test_the_sdk_reads_only_the_secret_key_from_the_environment() -> None:
     read: set[str] = set()
     for path in SRC.glob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
@@ -278,5 +315,85 @@ def test_the_sdk_reads_only_its_two_environment_variables() -> None:
                 read.add(path.name)
     assert read == {"_client.py"}
     source = (SRC / "_client.py").read_text()
-    assert source.count("os.environ") == 2
-    assert "SECRET_KEY_ENV" in source and "API_URL_ENV" in source
+    assert source.count("os.environ") == 1
+    assert "os.environ.get(SECRET_KEY_ENV" in source
+
+
+PYTHON_FILES = sorted(
+    path
+    for root in (SRC, Path(__file__).parent)
+    for path in root.rglob("*.py")
+    if "__pycache__" not in path.parts
+)
+
+
+@pytest.mark.parametrize("path", PYTHON_FILES, ids=lambda path: f"{path.parent.name}/{path.name}")
+def test_no_conditional_expressions(path: Path) -> None:
+    """The SDK never uses ``a if c else b``: an if statement says it plainly."""
+    found = [
+        node.lineno for node in ast.walk(ast.parse(path.read_text())) if isinstance(node, ast.IfExp)
+    ]
+    assert found == [], f"{path.name} has a conditional expression on lines {found}"
+
+
+def test_the_structure_check_sees_a_conditional_expression() -> None:
+    tree = ast.parse("value = 1 if flag else 2")
+    assert any(isinstance(node, ast.IfExp) for node in ast.walk(tree))
+
+
+VOCABULARY_FILES = {"_vocabulary.py", "_names.py"}
+
+
+def _wire_words() -> set[str]:
+    vocabulary = json.loads((Path(__file__).parent / "data" / "vocabulary.json").read_text())
+    words = {code for group in vocabulary["errorCodes"].values() for code in group["codes"]}
+    for value_set in vocabulary["valueSets"].values():
+        words.update(value_set["values"].values())
+    words.add(vocabulary["environmentVariables"]["SECRET_KEY"])
+    words.update(vocabulary["paths"].values())
+    return words
+
+
+def _docstrings(tree: ast.Module) -> set[int]:
+    found: set[int] = set()
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if not isinstance(body, list):
+            continue
+        for statement in body:
+            if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant):
+                found.add(id(statement.value))
+    return found
+
+
+def _export_names(tree: ast.Module) -> set[int]:
+    """Return the string constants that name exports in ``__all__``: they are names, not values."""
+    found: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        if any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets):
+            found.update(
+                id(item) for item in ast.walk(node.value) if isinstance(item, ast.Constant)
+            )
+    return found
+
+
+@pytest.mark.parametrize("path", sorted(SRC.glob("*.py")), ids=lambda path: path.name)
+def test_wire_words_are_spelled_only_in_the_constants_modules(path: Path) -> None:
+    """Every shared value and header name is spelled once, in _vocabulary or _names."""
+    if path.name in VOCABULARY_FILES:
+        return
+    words = _wire_words()
+    header = re.compile(r"(x-fs-[a-z0-9-]+|webhook-(id|timestamp|signature))", re.IGNORECASE)
+    tree = ast.parse(path.read_text())
+    skipped = _docstrings(tree) | _export_names(tree)
+    spelled = [
+        (node.lineno, node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in skipped
+        and (node.value in words or header.fullmatch(node.value))
+    ]
+    assert spelled == [], f"{path.name} spells wire words inline: {spelled}"

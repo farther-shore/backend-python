@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ._values import Value
+from ._vocabulary import ReplayMode
 
 
 @dataclass(frozen=True)
@@ -24,15 +24,6 @@ class HealthReport:
     metering: bool
 
 
-class ReplayMode(Value):
-    """How far a client's replay protection reaches."""
-
-    SHARED = "shared"
-    """A store you passed, shared by every process that uses it."""
-    SINGLE_INSTANCE = "single-instance"
-    """The default in-memory store, which covers this process only."""
-
-
 @dataclass(frozen=True)
 class ReplayProtection:
     """How far one-time-use enforcement of a signed request reaches.
@@ -41,8 +32,9 @@ class ReplayProtection:
     deployment. Inside that window the replay store refuses a second copy.
 
     Attributes:
-        mode: ``"single-instance"`` with the default in-memory store, which
-            covers this process only; ``"shared"`` with a store you passed.
+        mode: :attr:`ReplayMode.SINGLE_INSTANCE` with the default in-memory
+            store, which covers this process only; :attr:`ReplayMode.SHARED`
+            with a store you passed.
         cross_replica: Whether a replay is refused by every worker process
             and replica, not just the one that saw the request first.
     """

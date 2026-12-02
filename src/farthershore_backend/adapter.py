@@ -12,34 +12,48 @@ import threading
 from collections.abc import Mapping
 from typing import Any
 
-from . import _routes, _wire
-from ._errors import Code, FartherShoreError
+from . import _names, _routes, _wire
+from ._errors import FartherShoreError
+from ._vocabulary import WEBHOOK_PATH, ErrorCode
 from ._webhooks import MAX_BODY_BYTES as WEBHOOK_MAX_BODY_BYTES
-from ._webhooks import WEBHOOK_PATH
 
 __all__ = [
+    "CONTENT_LENGTH_HEADER",
+    "CONTENT_TYPE_HEADER",
     "CONTEXT_KEY",
     "JSON_CONTENT_TYPE",
+    "PLATFORM_HEADER_PREFIX",
     "SIGNATURE_HEADER",
     "WEBHOOK_MAX_BODY_BYTES",
     "WEBHOOK_PATH",
     "ResponseState",
+    "answers",
     "declared_length",
     "is_platform_header",
     "json_body",
+    "payload_too_large",
     "refusal",
     "route_path",
     "too_large",
 ]
 
-CONTEXT_KEY = "farthershore"
+CONTEXT_KEY = _names.CONTEXT_KEY
 """The name the verified context is stored under in request-scoped state."""
 
-JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+JSON_CONTENT_TYPE = _names.JSON_UTF8
 """The content type of every response the SDK writes itself."""
 
-SIGNATURE_HEADER = _wire.HEADER_SIGNATURE
+SIGNATURE_HEADER = _names.HEADER_SIGNATURE
 """The header whose absence means a request did not come through the gateway."""
+
+PLATFORM_HEADER_PREFIX = _names.HEADER_PREFIX
+"""The prefix of every request header the platform owns."""
+
+CONTENT_TYPE_HEADER = _names.LOWER_CONTENT_TYPE
+"""The content type header, as read from lower-cased request headers."""
+
+CONTENT_LENGTH_HEADER = _names.LOWER_CONTENT_LENGTH
+"""The content length header, as read from lower-cased request headers."""
 
 
 class ResponseState:
@@ -75,6 +89,16 @@ def json_body(body: Mapping[str, Any]) -> bytes:
     return json.dumps(body, separators=(",", ":")).encode("utf-8")
 
 
+def answers(error: FartherShoreError) -> bool:
+    """Return whether an error is answered over HTTP, rather than propagated.
+
+    An error with a status (a refused request) is answered. One without
+    (malformed usage, a report that was not recorded) propagates to the
+    framework like any other exception.
+    """
+    return error.status is not None
+
+
 def refusal(error: FartherShoreError) -> tuple[int, bytes]:
     """Return the status and encoded body that answer a refused request."""
     status, body = error.to_response()
@@ -84,8 +108,13 @@ def refusal(error: FartherShoreError) -> tuple[int, bytes]:
 def too_large() -> FartherShoreError:
     """Return the error for a request body over the platform ceiling."""
     return FartherShoreError(
-        Code.BODY_TOO_LARGE, f"request body exceeds the {_wire.MAX_BODY_BYTES}-byte limit"
+        ErrorCode.BODY_TOO_LARGE, f"request body exceeds the {_wire.MAX_BODY_BYTES}-byte limit"
     )
+
+
+def payload_too_large() -> tuple[int, bytes]:
+    """Return the status and encoded body that answer an oversized webhook delivery."""
+    return refusal(FartherShoreError(ErrorCode.PAYLOAD_TOO_LARGE, "webhook body is too large"))
 
 
 def declared_length(value: str | None) -> int | None:
@@ -107,4 +136,4 @@ def route_path(template: str, *, angle_brackets: bool = False) -> str:
 def is_platform_header(name: str) -> bool:
     """Return whether a request header belongs to the platform and must be removed."""
     # An underscore spelling reaches a WSGI app as the same variable.
-    return name.lower().replace("_", "-").startswith(_wire.HEADER_PREFIX)
+    return name.lower().replace("_", "-").startswith(_names.HEADER_PREFIX)

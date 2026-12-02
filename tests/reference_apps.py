@@ -10,14 +10,14 @@ import time
 from collections.abc import Callable
 from typing import Annotated, Any
 
-from farthershore_backend import Client, Usage, require_principal
+from farthershore_backend import Client, ErrorCode, Usage, require_principal
 
-CALL = Usage("calls", {"calls": 1})
+CALL = Usage(meter="calls", values={"calls": 1})
 Ran = Callable[[], None]
 
 
 def tokens(count: int) -> Usage:
-    return Usage("tokens", {"output_tokens": count})
+    return Usage(meter="tokens", values={"output_tokens": count})
 
 
 def platform_headers(names: Any) -> list[str]:
@@ -66,7 +66,7 @@ def asgi_app(fs: Client, ran: Ran) -> Any:
             try:
                 body = json.loads(await read(receive))
             except ValueError:
-                await respond(send, 400, {"error": "invalid_json"})
+                await respond(send, 400, {"error": ErrorCode.INVALID_JSON})
                 return
             verified.report(CALL)
             await respond(
@@ -98,7 +98,7 @@ def asgi_app(fs: Client, ran: Ran) -> Any:
         else:
             await respond(send, 404, {"error": "not_found"})
 
-    return FartherShoreMiddleware(app, fs)
+    return FartherShoreMiddleware(app, client=fs)
 
 
 # --- Starlette -------------------------------------------------------------
@@ -119,7 +119,7 @@ def starlette_app(fs: Client, ran: Ran) -> Any:
         try:
             body = await request.json()
         except ValueError:
-            return JSONResponse({"error": "invalid_json"}, status_code=400)
+            return JSONResponse({"error": ErrorCode.INVALID_JSON}, status_code=400)
         verified.report(CALL)
         assert request.state.farthershore is verified
         return JSONResponse(
@@ -188,8 +188,7 @@ def fastapi_app(fs: Client, ran: Ran) -> Any:
     from fastapi.responses import StreamingResponse
 
     from farthershore_backend import Context
-    from farthershore_backend.fastapi import Caller, FartherShoreMiddleware
-    from farthershore_backend.fastapi import require_principal as requires
+    from farthershore_backend.fastapi import Caller, FartherShoreMiddleware, requires
 
     app = FastAPI()
     app.add_middleware(FartherShoreMiddleware, client=fs)
@@ -269,7 +268,9 @@ def wsgi_app(fs: Client, ran: Ran) -> Any:
 
     def read(environ: Any) -> bytes:
         length = int(environ.get("CONTENT_LENGTH") or 0)
-        return environ["wsgi.input"].read(length) if length else b""
+        if not length:
+            return b""
+        return environ["wsgi.input"].read(length)
 
     def app(environ: Any, start_response: Any) -> Any:
         route = (environ["REQUEST_METHOD"], environ["PATH_INFO"])
@@ -283,7 +284,7 @@ def wsgi_app(fs: Client, ran: Ran) -> Any:
             try:
                 body = json.loads(read(environ))
             except ValueError:
-                return respond(start_response, "400 Bad Request", {"error": "invalid_json"})
+                return respond(start_response, "400 Bad Request", {"error": ErrorCode.INVALID_JSON})
             verified.report(CALL)
             return respond(
                 start_response,
@@ -319,7 +320,7 @@ def wsgi_app(fs: Client, ran: Ran) -> Any:
             return forever()
         return respond(start_response, "404 Not Found", {"error": "not_found"})
 
-    return FartherShoreMiddleware(app, fs)
+    return FartherShoreMiddleware(app, client=fs)
 
 
 # --- Flask -----------------------------------------------------------------
@@ -329,10 +330,12 @@ def flask_app(fs: Client, ran: Ran) -> Any:
     from flask import Flask, Response, jsonify, request
 
     from farthershore_backend.flask import FartherShore, get_context
-    from farthershore_backend.flask import require_principal as caller
+
+    def caller(permission: str | None = None) -> Any:
+        return require_principal(get_context(), permission=permission)
 
     app = Flask(__name__)
-    FartherShore(app, fs)
+    FartherShore(app, client=fs)
 
     @app.post("/v1/echo")
     def echo() -> Any:

@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
 
 from conftest import CALLER, Clock, Platform
 from farthershore_backend import (
+    DEFAULT_API_URL,
     MAX_BODY_BYTES,
     Client,
+    ConfigurationError,
+    ErrorCode,
     FartherShoreError,
+    IncomingRequest,
     MemoryNonceStore,
-    Request,
     _wire,
 )
 from farthershore_backend.testing import Caller, member
@@ -25,13 +29,13 @@ PRODUCTION = {
 }
 
 
-def refused(client: Client, request: Request) -> FartherShoreError:
+def refused(client: Client, request: IncomingRequest) -> FartherShoreError:
     with pytest.raises(FartherShoreError) as caught:
         client.verify_request(request)
     return caught.value
 
 
-def edit(request: Request, **headers: Any) -> Request:
+def edit(request: IncomingRequest, **headers: Any) -> IncomingRequest:
     merged = {**request.headers}
     for name, value in headers.items():
         key = "x-fs-" + name.replace("_", "-")
@@ -39,7 +43,7 @@ def edit(request: Request, **headers: Any) -> Request:
             merged.pop(key, None)
         else:
             merged[key] = value
-    return Request(
+    return IncomingRequest(
         method=request.method,
         path=request.path,
         raw_query=request.raw_query,
@@ -78,16 +82,16 @@ def test_verification_makes_no_network_call_once_warm(
 
 
 def test_missing_signature(platform: Platform, client: Client, clock: Clock) -> None:
-    error = refused(client, Request(method="POST", path="/v1/echo"))
-    assert (error.code, error.status) == ("missing_signature", 401)
+    error = refused(client, IncomingRequest(method="POST", path="/v1/echo"))
+    assert (error.code, error.status) == (ErrorCode.MISSING_SIGNATURE, 401)
     error = refused(client, edit(platform.request(clock=clock), signature=""))
-    assert error.code == "missing_signature"
+    assert error.code == ErrorCode.MISSING_SIGNATURE
 
 
 def test_an_unsigned_request_never_reaches_the_keys_or_the_replay_store(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
-    refused(client, Request(method="POST", path="/v1/echo"))
+    refused(client, IncomingRequest(method="POST", path="/v1/echo"))
     assert "/.well-known/jwks.json" not in platform.calls
 
 
@@ -108,7 +112,7 @@ def test_malformed_signature_when_a_required_header_is_missing(
     platform: Platform, client: Client, clock: Clock, header: str
 ) -> None:
     error = refused(client, edit(platform.request(clock=clock), **{header: None}))
-    assert (error.code, error.status) == ("malformed_signature", 401)
+    assert (error.code, error.status) == (ErrorCode.MALFORMED_SIGNATURE, 401)
 
 
 @pytest.mark.parametrize(
@@ -118,7 +122,7 @@ def test_malformed_signature_when_a_required_header_is_empty(
     platform: Platform, client: Client, clock: Clock, header: str
 ) -> None:
     assert refused(client, edit(platform.request(clock=clock), **{header: ""})).code == (
-        "malformed_signature"
+        ErrorCode.MALFORMED_SIGNATURE
     )
 
 
@@ -127,7 +131,7 @@ def test_malformed_signature_when_the_timestamp_is_not_an_integer(
     platform: Platform, client: Client, clock: Clock, value: str
 ) -> None:
     assert refused(client, edit(platform.request(clock=clock), timestamp=value)).code == (
-        "malformed_signature"
+        ErrorCode.MALFORMED_SIGNATURE
     )
 
 
@@ -135,16 +139,16 @@ def test_malformed_signature_when_the_signature_cannot_be_decoded(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
     assert refused(client, edit(platform.request(clock=clock), signature="not base64!")).code == (
-        "malformed_signature"
+        ErrorCode.MALFORMED_SIGNATURE
     )
 
 
 def test_bad_signature(platform: Platform, client: Client, clock: Clock) -> None:
     request = platform.request(caller=CALLER, clock=clock)
-    assert refused(client, edit(request, signature="A" * 86)).code == "bad_signature"
-    assert refused(client, edit(request, signature="AAAA")).code == "bad_signature"
+    assert refused(client, edit(request, signature="A" * 86)).code == ErrorCode.BAD_SIGNATURE
+    assert refused(client, edit(request, signature="AAAA")).code == ErrorCode.BAD_SIGNATURE
     other = Platform().request(caller=CALLER, clock=clock)
-    assert refused(client, other).code == "bad_signature"
+    assert refused(client, other).code == ErrorCode.BAD_SIGNATURE
 
 
 @pytest.mark.parametrize(
@@ -162,7 +166,7 @@ def test_bad_signature_when_the_request_line_differs(
     platform: Platform, client: Client, clock: Clock, change: dict[str, str]
 ) -> None:
     request = platform.request("POST", "/v1/echo?x=1", clock=clock)
-    changed = Request(
+    changed = IncomingRequest(
         **{
             "method": request.method,
             "path": request.path,
@@ -171,7 +175,7 @@ def test_bad_signature_when_the_request_line_differs(
             **change,
         }
     )
-    assert refused(client, changed).code == "bad_signature"
+    assert refused(client, changed).code == ErrorCode.BAD_SIGNATURE
 
 
 @pytest.mark.parametrize(
@@ -182,26 +186,28 @@ def test_bad_signature_when_a_signed_header_differs(
 ) -> None:
     request = platform.request(caller=CALLER, clock=clock)
     forged = _wire.encode_context({"cv": 2, "sub": "attacker", "businessId": "biz_test"})
-    value = forged if header == "context" else "changed"
-    assert refused(client, edit(request, **{header: value})).code == "bad_signature"
+    value = "changed"
+    if header == "context":
+        value = forged
+    assert refused(client, edit(request, **{header: value})).code == ErrorCode.BAD_SIGNATURE
 
 
 def test_dropping_the_caller_context_breaks_the_signature(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
     request = platform.request(caller=CALLER, clock=clock)
-    assert refused(client, edit(request, context=None)).code == "bad_signature"
+    assert refused(client, edit(request, context=None)).code == ErrorCode.BAD_SIGNATURE
 
 
 def test_timestamp_window(platform: Platform, client: Client, clock: Clock) -> None:
     for offset, code in (
         (-300, None),
         (300, None),
-        (-301, "clock_skew"),
-        (305, "clock_skew"),
-        (-306, "expired_signature"),
-        (306, "expired_signature"),
-        (86_400, "expired_signature"),
+        (-301, ErrorCode.CLOCK_SKEW),
+        (305, ErrorCode.CLOCK_SKEW),
+        (-306, ErrorCode.EXPIRED_SIGNATURE),
+        (306, ErrorCode.EXPIRED_SIGNATURE),
+        (86_400, ErrorCode.EXPIRED_SIGNATURE),
     ):
         request = platform.request(at=clock.now + offset)
         if code is None:
@@ -214,28 +220,28 @@ def test_timestamp_window(platform: Platform, client: Client, clock: Clock) -> N
 def test_body_hash_mismatch(platform: Platform, client: Client, clock: Clock) -> None:
     request = platform.request(body=b'{"q":2}', signed_body=b'{"q":1}', clock=clock)
     error = refused(client, request)
-    assert (error.code, error.status) == ("body_hash_mismatch", 401)
+    assert (error.code, error.status) == (ErrorCode.BODY_HASH_MISMATCH, 401)
     empty = platform.request(body=b"", signed_body=b"x", clock=clock)
-    assert refused(client, empty).code == "body_hash_mismatch"
+    assert refused(client, empty).code == ErrorCode.BODY_HASH_MISMATCH
 
 
 def test_an_exempt_body_is_signed_as_a_marker(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
     signed = platform.request(content_type="application/octet-stream", clock=clock)
-    exempt = Request(
+    exempt = IncomingRequest(
         method=signed.method, path=signed.path, headers=signed.headers, body_exempt=True
     )
     assert client.verify_request(exempt).body_hash == "STREAM"
     again = platform.request(content_type="application/octet-stream", clock=clock)
-    assert refused(client, again).code == "body_hash_mismatch"
+    assert refused(client, again).code == ErrorCode.BODY_HASH_MISMATCH
 
 
 def test_body_too_large(platform: Platform, client: Client, clock: Clock) -> None:
     body = b"a" * (MAX_BODY_BYTES + 1)
     error = refused(client, platform.request(body=body, clock=clock))
-    assert (error.code, error.status) == ("body_too_large", 413)
-    assert error.to_response() == (413, {"error": "body_too_large"})
+    assert (error.code, error.status) == (ErrorCode.BODY_TOO_LARGE, 413)
+    assert error.to_response() == (413, {"error": ErrorCode.BODY_TOO_LARGE})
 
 
 def test_a_body_at_the_ceiling_is_accepted(
@@ -249,23 +255,98 @@ def test_route_mismatch_for_another_business_or_backend(
 ) -> None:
     request = platform.request(clock=clock)
     error = refused(client, edit(request, business_id="biz_other"))
-    assert (error.code, error.status) == ("route_mismatch", 401)
-    assert refused(client, edit(request, backend_id="be_other")).code == "route_mismatch"
+    assert (error.code, error.status) == (ErrorCode.ROUTE_MISMATCH, 401)
+    assert platform.count("/.well-known/jwks.json") == 0
+    other = platform.request(backend_id="be_other", clock=clock)
+    assert refused(client, other).code == ErrorCode.ROUTE_MISMATCH
+    # A backend id changed after signing fails the signature.
+    assert refused(client, edit(request, backend_id="be_other")).code == ErrorCode.BAD_SIGNATURE
+
+
+def test_a_backend_added_after_startup_is_accepted_after_one_refresh(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    client.verify_request(platform.request(clock=clock))
+    platform.overrides["backendIds"] = ["be_test", "be_new"]
+    context = client.verify_request(platform.request(backend_id="be_new", clock=clock))
+    assert context.backend_id == "be_new"
+    assert platform.count("/v1/runtime/bootstrap") == 2
+
+
+def test_an_unknown_backend_with_a_bad_signature_never_refreshes(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    client.verify_request(platform.request(clock=clock))
+    platform.overrides["backendIds"] = ["be_test", "be_new"]
+    request = edit(platform.request(clock=clock), backend_id="be_new")
+    assert refused(client, request).code == ErrorCode.BAD_SIGNATURE
+    assert platform.count("/v1/runtime/bootstrap") == 1
+
+
+def test_unknown_backend_refreshes_are_rate_limited(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    client.verify_request(platform.request(clock=clock))
+    for _ in range(20):
+        request = platform.request(backend_id="be_unknown", clock=clock)
+        assert refused(client, request).code == ErrorCode.ROUTE_MISMATCH
+    assert platform.count("/v1/runtime/bootstrap") == 2
+
+
+def test_an_unknown_backend_and_route_share_one_refresh(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    client.verify_request(platform.request(clock=clock))
+    platform.overrides["backendIds"] = ["be_test", "be_new"]
+    platform.overrides["routes"] = [{"id": "route_test"}, {"id": "route_new"}]
+    context = client.verify_request(
+        platform.request(backend_id="be_new", route_id="route_new", clock=clock)
+    )
+    assert (context.backend_id, context.route_id) == ("be_new", "route_new")
+    assert platform.count("/v1/runtime/bootstrap") == 2
+
+
+def test_a_later_gate_reuses_the_requests_refresh_when_its_slot_is_spent(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    client.verify_request(platform.request(clock=clock))
+    early = platform.request(route_id="route_new", clock=clock)
+    assert refused(client, early).code == ErrorCode.ROUTE_UNKNOWN
+    assert platform.count("/v1/runtime/bootstrap") == 2
+    platform.overrides["backendIds"] = ["be_test", "be_new"]
+    platform.overrides["routes"] = [{"id": "route_test"}, {"id": "route_new"}]
+    context = client.verify_request(
+        platform.request(backend_id="be_new", route_id="route_new", clock=clock)
+    )
+    assert context.route_id == "route_new"
+    assert platform.count("/v1/runtime/bootstrap") == 3
+
+
+def test_a_refused_backend_can_be_retried_unchanged(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    request = platform.request(backend_id="be_new", clock=clock)
+    assert refused(client, request).code == ErrorCode.ROUTE_MISMATCH
+    platform.overrides["backendIds"] = ["be_test", "be_new"]
+    clock.advance(31)
+    assert client.verify_request(request).backend_id == "be_new"
 
 
 def test_unknown_key_id(platform: Platform, client: Client, clock: Clock) -> None:
     request = edit(platform.request(clock=clock), key_id="other-key")
     error = refused(client, request)
-    assert (error.code, error.status) == ("unknown_key_id", 401)
+    assert (error.code, error.status) == (ErrorCode.UNKNOWN_KEY_ID, 401)
 
 
 def test_jwks_unavailable_on_a_cold_cache(platform: Platform, client: Client, clock: Clock) -> None:
     platform.fail["/.well-known/jwks.json"] = OSError("connection refused")
     error = refused(client, platform.request(clock=clock))
-    assert (error.code, error.status) == ("jwks_unavailable", 401)
+    assert (error.code, error.status) == (ErrorCode.JWKS_UNAVAILABLE, 401)
 
 
-def sign_context(platform: Platform, claims: dict[str, Any], clock: Clock, **sign: Any) -> Request:
+def sign_context(
+    platform: Platform, claims: dict[str, Any], clock: Clock, **sign: Any
+) -> IncomingRequest:
     caller = Caller(claims)
     request = platform.request(caller=caller, clock=clock, **sign)
     return request
@@ -280,7 +361,7 @@ def test_context_unverified(platform: Platform, client: Client, clock: Clock) ->
         {**base, "permissions": "all"},
     ):
         error = refused(client, sign_context(platform, claims, clock))
-        assert (error.code, error.status) == ("context_unverified", 401), claims
+        assert (error.code, error.status) == (ErrorCode.CONTEXT_UNVERIFIED, 401), claims
 
 
 def test_context_minted_for_another_business_is_refused(
@@ -310,8 +391,8 @@ def test_context_minted_for_another_business_is_refused(
         "x-fs-context": foreign,
         "x-fs-signature": _wire.sign(canonical, platform._key),
     }
-    error = refused(client, Request(method="POST", path="/v1/echo", headers=headers))
-    assert error.code == "context_unverified"
+    error = refused(client, IncomingRequest(method="POST", path="/v1/echo", headers=headers))
+    assert error.code == ErrorCode.CONTEXT_UNVERIFIED
 
 
 def test_environment_mismatch_between_context_and_header(
@@ -319,9 +400,12 @@ def test_environment_mismatch_between_context_and_header(
 ) -> None:
     claims = {**member("org-1", "user-1").claims, "environmentId": "env_1"}
     error = refused(client, sign_context(platform, claims, clock))
-    assert (error.code, error.status) == ("environment_mismatch", 401)
+    assert (error.code, error.status) == (ErrorCode.ENVIRONMENT_MISMATCH, 401)
     absent = {k: v for k, v in member("org-1", "user-1").claims.items() if k != "environmentId"}
-    assert refused(client, sign_context(platform, absent, clock)).code == "environment_mismatch"
+    assert (
+        refused(client, sign_context(platform, absent, clock)).code
+        == ErrorCode.ENVIRONMENT_MISMATCH
+    )
 
 
 def test_environment_mismatch_when_the_key_does_not_serve_production(
@@ -332,14 +416,14 @@ def test_environment_mismatch_when_the_key_does_not_serve_production(
         "accepts": {"production": False, "nonProduction": "all"},
     }
     error = refused(client, platform.request(clock=clock))
-    assert (error.code, error.status) == ("environment_mismatch", 401)
+    assert (error.code, error.status) == (ErrorCode.ENVIRONMENT_MISMATCH, 401)
 
 
 def test_a_key_without_an_accepts_list_fails_closed(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
     platform.overrides["environment"] = {"scope": "env:env_1", "accepts": None}
-    assert refused(client, platform.request(clock=clock)).code == "environment_mismatch"
+    assert refused(client, platform.request(clock=clock)).code == ErrorCode.ENVIRONMENT_MISMATCH
 
 
 def test_a_key_scoped_to_all_serves_without_an_accepts_list(
@@ -354,7 +438,7 @@ def test_environment_unknown_refreshes_once_then_refuses(
 ) -> None:
     platform.overrides["environments"] = [PREVIEW]
     error = refused(client, platform.request(clock=clock))
-    assert (error.code, error.status) == ("environment_unknown", 401)
+    assert (error.code, error.status) == (ErrorCode.ENVIRONMENT_UNKNOWN, 401)
     assert platform.count("/v1/runtime/bootstrap") == 2
     refused(client, platform.request(clock=clock))
     assert platform.count("/v1/runtime/bootstrap") == 2
@@ -368,8 +452,8 @@ def test_route_unknown_refreshes_once_then_refuses(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
     error = refused(client, platform.request(route_id="route_new", clock=clock))
-    assert (error.code, error.status) == ("route_unknown", 403)
-    assert error.to_response() == (403, {"error": "route_unknown", "routeId": "route_new"})
+    assert (error.code, error.status) == (ErrorCode.ROUTE_UNKNOWN, 403)
+    assert error.to_response() == (403, {"error": ErrorCode.ROUTE_UNKNOWN, "routeId": "route_new"})
     assert platform.count("/v1/runtime/bootstrap") == 2
     refused(client, platform.request(route_id="route_new", clock=clock))
     assert platform.count("/v1/runtime/bootstrap") == 2
@@ -389,7 +473,7 @@ def test_a_refused_route_can_be_retried_unchanged(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
     request = platform.request(route_id="route_new", clock=clock)
-    assert refused(client, request).code == "route_unknown"
+    assert refused(client, request).code == ErrorCode.ROUTE_UNKNOWN
     platform.overrides["routes"] = [{"id": "route_new"}]
     clock.advance(31)
     client.verify_request(request)
@@ -405,9 +489,9 @@ def test_replayed_nonce(platform: Platform, client: Client, clock: Clock) -> Non
     request = platform.request(caller=CALLER, clock=clock)
     client.verify_request(request)
     error = refused(client, request)
-    assert (error.code, error.status) == ("replayed_nonce", 401)
+    assert (error.code, error.status) == (ErrorCode.REPLAYED_NONCE, 401)
     clock.advance(200)
-    assert refused(client, request).code == "replayed_nonce"
+    assert refused(client, request).code == ErrorCode.REPLAYED_NONCE
 
 
 def test_an_id_is_remembered_for_as_long_as_its_signature_is_accepted(
@@ -418,16 +502,16 @@ def test_an_id_is_remembered_for_as_long_as_its_signature_is_accepted(
     client.verify_request(request)
     for _ in range(11):
         clock.advance(50)
-        assert refused(client, request).code == "replayed_nonce"
+        assert refused(client, request).code == ErrorCode.REPLAYED_NONCE
     clock.advance(60)
-    assert refused(client, request).code == "expired_signature"
+    assert refused(client, request).code == ErrorCode.EXPIRED_SIGNATURE
 
 
 def test_a_request_refused_before_the_replay_check_does_not_consume_its_id(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
     request = platform.request(caller=CALLER, clock=clock)
-    assert refused(client, edit(request, signature="A" * 86)).code == "bad_signature"
+    assert refused(client, edit(request, signature="A" * 86)).code == ErrorCode.BAD_SIGNATURE
     client.verify_request(request)
 
 
@@ -441,7 +525,7 @@ def test_a_replay_store_that_cannot_answer_refuses_the_request(
 ) -> None:
     client = platform.client(_now=clock, nonce_store=BrokenStore())
     error = refused(client, platform.request(clock=clock))
-    assert error.code == "replayed_nonce"
+    assert error.code == ErrorCode.REPLAYED_NONCE
     assert "unavailable" in error.message
 
 
@@ -461,10 +545,10 @@ def test_a_custom_replay_store_is_consulted_only_for_verified_requests(
     client = platform.client(_now=clock, nonce_store=store)
     request = platform.request(clock=clock)
     refused(client, edit(request, signature="A" * 86))
-    refused(client, Request(method="GET", path="/"))
+    refused(client, IncomingRequest(method="GET", path="/"))
     assert store.seen == []
     client.verify_request(request)
-    assert refused(client, request).code == "replayed_nonce"
+    assert refused(client, request).code == ErrorCode.REPLAYED_NONCE
     assert store.seen == [request.headers["x-fs-request-id"]] * 2
 
 
@@ -472,17 +556,24 @@ def test_refusals_come_in_a_fixed_order(platform: Platform, client: Client, cloc
     """Each request breaks one more check than the last; the earliest one wins."""
     wrong = Platform()
     request = platform.request(body=b"x", signed_body=b"y", at=clock.now - 400, clock=clock)
-    assert refused(client, edit(request, key_id=None)).code == "malformed_signature"
-    assert refused(client, edit(request, business_id="biz_other")).code == "expired_signature"
+    assert refused(client, edit(request, key_id=None)).code == ErrorCode.MALFORMED_SIGNATURE
+    assert (
+        refused(client, edit(request, business_id="biz_other")).code == ErrorCode.EXPIRED_SIGNATURE
+    )
     recent = platform.request(body=b"x", signed_body=b"y", clock=clock)
-    assert refused(client, edit(recent, business_id="biz_other")).code == "body_hash_mismatch"
+    assert (
+        refused(client, edit(recent, business_id="biz_other")).code == ErrorCode.BODY_HASH_MISMATCH
+    )
     matching = platform.request(body=b"x", clock=clock)
     assert refused(client, edit(matching, business_id="biz_other", key_id="k")).code == (
-        "route_mismatch"
+        ErrorCode.ROUTE_MISMATCH
     )
-    assert refused(client, edit(matching, key_id="k", signature="A" * 86)).code == "unknown_key_id"
+    assert (
+        refused(client, edit(matching, key_id="k", signature="A" * 86)).code
+        == ErrorCode.UNKNOWN_KEY_ID
+    )
     foreign = wrong.request(body=b"x", route_id="route_new", clock=clock)
-    assert refused(client, foreign).code == "bad_signature"
+    assert refused(client, foreign).code == ErrorCode.BAD_SIGNATURE
     assert platform.count("/v1/runtime/bootstrap") == 1
 
 
@@ -490,12 +581,50 @@ def test_client_needs_a_secret_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FS_SECRET_KEY", raising=False)
     with pytest.raises(FartherShoreError) as missing:
         Client()
-    assert missing.value.code == "missing_token"
+    assert missing.value.code == ErrorCode.MISSING_TOKEN
     with pytest.raises(FartherShoreError) as invalid:
-        Client("sk_live_nope")
-    assert invalid.value.code == "invalid_token"
+        Client(secret_key="sk_live_nope")
+    assert invalid.value.code == ErrorCode.INVALID_TOKEN
     monkeypatch.setenv("FS_SECRET_KEY", "fsrt_test_env")
     assert Client()._secret_key == "fsrt_test_env"
+    assert Client(secret_key="fsrt_test_code")._secret_key == "fsrt_test_code"
+
+
+def test_the_api_url_is_never_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FS_CORE_URL", "https://elsewhere.example")
+    assert Client(secret_key="fsrt_test_key")._api_url == DEFAULT_API_URL
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"secret_key": 1},
+        {"api_url": "core.example"},
+        {"nonce_store": object()},
+        {"instance_id": 7},
+        {"logger": "farthershore"},
+        {"http_client": "requests"},
+        {"webhook_secrets": "fswh_abc"},
+        {"webhook_secrets": []},
+    ],
+)
+def test_a_bad_option_is_a_configuration_error(options: dict[str, Any]) -> None:
+    with pytest.raises(ConfigurationError) as caught:
+        Client(**{"secret_key": "fsrt_test_key", **options})
+    assert caught.value.code is ErrorCode.INVALID_CONFIGURATION
+    assert isinstance(caught.value, (FartherShoreError, ValueError))
+
+
+def test_a_client_closes_as_a_context_manager(platform: Platform) -> None:
+    with platform.client() as client:
+        assert isinstance(client, Client)
+    assert client._closed
+
+    async def main() -> Client:
+        async with platform.client() as client:
+            return client
+
+    assert asyncio.run(main())._closed
 
 
 def test_an_empty_shared_replay_store_is_used_not_replaced(
@@ -506,4 +635,4 @@ def test_an_empty_shared_replay_store_is_used_not_replaced(
     second = platform.client(_now=clock, nonce_store=store)
     request = platform.request(clock=clock)
     first.verify_request(request)
-    assert refused(second, request).code == "replayed_nonce"
+    assert refused(second, request).code == ErrorCode.REPLAYED_NONCE

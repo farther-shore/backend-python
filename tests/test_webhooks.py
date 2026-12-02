@@ -11,15 +11,15 @@ import pytest
 from conftest import Clock, Platform
 from farthershore_backend import (
     Client,
-    Code,
-    EventType,
+    ErrorCode,
     FartherShoreError,
     HTTPResponse,
     WebhookEvent,
+    WebhookEventType,
     WebhookVerificationError,
     verify_webhook,
 )
-from farthershore_backend._webhooks import secret_key_bytes, sign_webhook
+from farthershore_backend._webhook_signing import secret_key_bytes, sign_webhook
 
 SECRET = "fswh_" + base64.b64encode(b"k" * 32).decode()
 NOW = 1_800_000_000
@@ -123,17 +123,19 @@ def deliver(client: Client, delivery: Any, **changes: Any) -> tuple[int, dict[st
 def test_a_delivery_reaches_its_handler(platform: Platform) -> None:
     client = platform.client()
     received: list[WebhookEvent] = []
-    client.on(EventType.SUBSCRIPTION_CREATED)(received.append)
-    delivery = platform.sign_webhook("subscription.created", {"subscriptionId": "sub_1"})
+    client.on(WebhookEventType.SUBSCRIPTION_CREATED)(received.append)
+    delivery = platform.sign_webhook(
+        WebhookEventType.SUBSCRIPTION_CREATED, {"subscriptionId": "sub_1"}
+    )
     assert deliver(client, delivery) == (200, {"ok": True, "kind": "handled", "id": delivery.id})
     (event,) = received
-    assert (event.id, event.type) == (delivery.id, "subscription.created")
+    assert (event.id, event.type) == (delivery.id, WebhookEventType.SUBSCRIPTION_CREATED)
     assert event.data == {"subscriptionId": "sub_1"}
     assert event.business_id == "biz_test"
     assert event.environment.is_production
     assert event.signed_at.timestamp() > 0
     assert platform.count("/v1/runtime/webhook-secrets") == 1
-    deliver(client, platform.sign_webhook("subscription.created", {}))
+    deliver(client, platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}))
     assert platform.count("/v1/runtime/webhook-secrets") == 1
 
 
@@ -141,7 +143,7 @@ def test_only_post_is_accepted(platform: Platform) -> None:
     response = platform.client().handle_webhook("GET", {}, b"")
     assert (response.status, response.body, response.headers) == (
         405,
-        {"error": "method_not_allowed"},
+        {"error": ErrorCode.METHOD_NOT_ALLOWED},
         {"Allow": "POST"},
     )
     assert platform.calls == []
@@ -150,7 +152,7 @@ def test_only_post_is_accepted(platform: Platform) -> None:
 def test_unhandled_and_unknown_events_are_acknowledged(platform: Platform) -> None:
     client = platform.client()
     unknown: list[WebhookEvent] = []
-    delivery = platform.sign_webhook("payment.failed", {"subscriptionId": "sub_1"})
+    delivery = platform.sign_webhook(WebhookEventType.PAYMENT_FAILED, {"subscriptionId": "sub_1"})
     assert deliver(client, delivery)[1]["kind"] == "ignored"
     newer = platform.sign_webhook("invoice.finalized", {"anything": [1, 2]})
     assert deliver(client, newer) == (200, {"ok": True, "kind": "unknown_type", "id": newer.id})
@@ -168,23 +170,25 @@ def test_unhandled_and_unknown_events_are_acknowledged(platform: Platform) -> No
 def test_a_failing_handler_asks_for_a_retry(platform: Platform) -> None:
     client = platform.client()
 
-    @client.on(EventType.PAYMENT_FAILED)
+    @client.on(WebhookEventType.PAYMENT_FAILED)
     def explode(event: WebhookEvent) -> None:
         raise RuntimeError("database is down")
 
-    delivery = platform.sign_webhook("payment.failed", {})
-    assert deliver(client, delivery) == (500, {"error": "handler_error", "id": delivery.id})
+    delivery = platform.sign_webhook(WebhookEventType.PAYMENT_FAILED, {})
+    assert deliver(client, delivery) == (500, {"error": ErrorCode.HANDLER_ERROR, "id": delivery.id})
 
 
 def test_a_coroutine_handler_runs_from_sync_code(platform: Platform) -> None:
     client = platform.client()
     received: list[str] = []
 
-    @client.on(EventType.WEBHOOK_TEST)
+    @client.on(WebhookEventType.WEBHOOK_TEST)
     async def handle(event: WebhookEvent) -> None:
         received.append(event.id)
 
-    delivery = platform.sign_webhook("webhook.test", {"businessId": "biz_test", "sentAt": "now"})
+    delivery = platform.sign_webhook(
+        WebhookEventType.WEBHOOK_TEST, {"businessId": "biz_test", "sentAt": "now"}
+    )
     assert deliver(client, delivery)[0] == 200
     assert received == [delivery.id]
 
@@ -192,18 +196,20 @@ def test_a_coroutine_handler_runs_from_sync_code(platform: Platform) -> None:
 def test_unauthentic_deliveries_never_reach_a_handler(platform: Platform) -> None:
     client = platform.client()
     received: list[WebhookEvent] = []
-    client.on(EventType.SUBSCRIPTION_CREATED)(received.append)
-    delivery = platform.sign_webhook("subscription.created", {"subscriptionId": "sub_1"})
+    client.on(WebhookEventType.SUBSCRIPTION_CREATED)(received.append)
+    delivery = platform.sign_webhook(
+        WebhookEventType.SUBSCRIPTION_CREATED, {"subscriptionId": "sub_1"}
+    )
     tampered = delivery.body.replace(b"sub_1", b"sub_2")
     assert deliver(client, delivery, body=tampered) == (401, {"error": "no_matching_signature"})
-    stale = platform.sign_webhook("subscription.created", {}, at=1_000_000_000)
+    stale = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, at=1_000_000_000)
     assert deliver(client, stale) == (401, {"error": "timestamp_out_of_tolerance"})
     assert deliver(client, delivery, headers={}) == (400, {"error": "missing_headers"})
-    other = platform.sign_webhook("subscription.created", {}, secret=SECRET)
+    other = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, secret=SECRET)
     assert deliver(client, other) == (401, {"error": "no_matching_signature"})
     assert deliver(client, delivery, body=b"x" * (1024 * 1024 + 1)) == (
         413,
-        {"error": "payload_too_large"},
+        {"error": ErrorCode.PAYLOAD_TOO_LARGE},
     )
     assert received == []
 
@@ -224,23 +230,25 @@ def resign(platform: Platform, delivery: Any, change: Any) -> Any:
 @pytest.mark.parametrize(
     ("change", "expected"),
     [
-        (lambda e: e.update(id="other"), (400, "invalid_envelope")),
-        (lambda e: e.pop("type"), (400, "invalid_envelope")),
-        (lambda e: e.update(createdAt="yesterday"), (400, "invalid_envelope")),
-        (lambda e: e.update(data=[]), (400, "invalid_envelope")),
-        (lambda e: e["data"].update(subscriptionId=7), (400, "invalid_envelope")),
-        (lambda e: e.pop("environmentId"), (400, "invalid_envelope")),
-        (lambda e: e.update(environmentId=7), (400, "invalid_envelope")),
-        (lambda e: e.pop("environment"), (400, "invalid_envelope")),
-        (lambda e: e["environment"].update(extra=1), (400, "invalid_envelope")),
-        (lambda e: e["environment"].update(kind="preview"), (400, "invalid_envelope")),
-        (lambda e: e.update(businessId="biz_other"), (401, "business_mismatch")),
+        (lambda e: e.update(id="other"), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e.pop("type"), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e.update(createdAt="yesterday"), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e.update(data=[]), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e["data"].update(subscriptionId=7), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e.pop("environmentId"), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e.update(environmentId=7), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e.pop("environment"), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e["environment"].update(extra=1), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e["environment"].update(kind="preview"), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e["environment"].update(kind=["production"]), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e["environment"].update(kind={}), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e.update(businessId="biz_other"), (401, ErrorCode.BUSINESS_MISMATCH)),
         (
             lambda e: (
                 e.update(environmentId="env_9"),
                 e["environment"].update(id="env_9", kind="preview", slug="production"),
             ),
-            (401, "environment_mismatch"),
+            (401, ErrorCode.ENVIRONMENT_MISMATCH),
         ),
     ],
 )
@@ -249,8 +257,10 @@ def test_a_signed_but_malformed_or_foreign_envelope_is_refused(
 ) -> None:
     client = platform.client()
     received: list[WebhookEvent] = []
-    client.on(EventType.SUBSCRIPTION_CREATED)(received.append)
-    delivery = platform.sign_webhook("subscription.created", {"subscriptionId": "sub_1"})
+    client.on(WebhookEventType.SUBSCRIPTION_CREATED)(received.append)
+    delivery = platform.sign_webhook(
+        WebhookEventType.SUBSCRIPTION_CREATED, {"subscriptionId": "sub_1"}
+    )
     status, body = deliver(client, resign(platform, delivery, change))
     assert (status, body["error"]) == expected
     assert received == []
@@ -258,7 +268,7 @@ def test_a_signed_but_malformed_or_foreign_envelope_is_refused(
 
 def test_a_body_that_is_not_json_is_refused(platform: Platform) -> None:
     client = platform.client()
-    delivery = platform.sign_webhook("subscription.created", {})
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
     headers = sign_webhook(
         secrets=[platform.webhook_secret],
         delivery_id=delivery.id,
@@ -267,7 +277,7 @@ def test_a_body_that_is_not_json_is_refused(platform: Platform) -> None:
     )
     assert deliver(client, delivery, headers=headers, body=b"{nope") == (
         400,
-        {"error": "invalid_json"},
+        {"error": ErrorCode.INVALID_JSON},
     )
 
 
@@ -279,8 +289,8 @@ def test_an_event_for_an_environment_the_key_does_not_serve_is_refused(
         "accepts": {"production": False, "nonProduction": "all"},
     }
     client = platform.client()
-    delivery = platform.sign_webhook("subscription.created", {})
-    assert deliver(client, delivery) == (401, {"error": "environment_mismatch"})
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
+    assert deliver(client, delivery) == (401, {"error": ErrorCode.ENVIRONMENT_MISMATCH})
 
 
 def test_a_secret_scoped_to_other_environments_does_not_authorize(platform: Platform) -> None:
@@ -290,8 +300,8 @@ def test_a_secret_scoped_to_other_environments_does_not_authorize(platform: Plat
         ]
     }
     client = platform.client()
-    delivery = platform.sign_webhook("subscription.created", {})
-    assert deliver(client, delivery) == (401, {"error": "environment_mismatch"})
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
+    assert deliver(client, delivery) == (401, {"error": ErrorCode.ENVIRONMENT_MISMATCH})
 
 
 def test_a_rotated_secret_is_picked_up_at_most_every_ten_seconds(
@@ -301,7 +311,9 @@ def test_a_rotated_secret_is_picked_up_at_most_every_ten_seconds(
     rotated = "fswh_" + base64.b64encode(b"r" * 32).decode()
 
     def send(secret: str) -> int:
-        delivery = platform.sign_webhook("subscription.created", {}, secret=secret, at=clock.now)
+        delivery = platform.sign_webhook(
+            WebhookEventType.SUBSCRIPTION_CREATED, {}, secret=secret, at=clock.now
+        )
         return deliver(client, delivery)[0]
 
     assert send(platform.webhook_secret) == 200
@@ -333,7 +345,9 @@ def test_a_previous_secret_verifies_until_it_expires(platform: Platform, clock: 
     client = platform.client(_now=clock)
 
     def send() -> int:
-        delivery = platform.sign_webhook("subscription.created", {}, secret=previous, at=clock.now)
+        delivery = platform.sign_webhook(
+            WebhookEventType.SUBSCRIPTION_CREATED, {}, secret=previous, at=clock.now
+        )
         return deliver(client, delivery)[0]
 
     assert send() == 200
@@ -343,15 +357,18 @@ def test_a_previous_secret_verifies_until_it_expires(platform: Platform, clock: 
 
 def test_secrets_that_cannot_be_read_answer_503(platform: Platform) -> None:
     client = platform.client()
-    delivery = platform.sign_webhook("subscription.created", {})
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
     platform.fail["/v1/runtime/webhook-secrets"] = HTTPResponse(status=403)
-    assert deliver(client, delivery) == (503, {"error": "webhook_secrets_unavailable"})
+    assert deliver(client, delivery) == (503, {"error": ErrorCode.WEBHOOK_SECRETS_UNAVAILABLE})
     platform.fail["/v1/runtime/webhook-secrets"] = OSError("down")
-    assert deliver(platform.client(), delivery) == (503, {"error": "webhook_secrets_unavailable"})
+    assert deliver(platform.client(), delivery) == (
+        503,
+        {"error": ErrorCode.WEBHOOK_SECRETS_UNAVAILABLE},
+    )
     del platform.fail["/v1/runtime/webhook-secrets"]
     platform.secrets_body = {"secrets": []}
     status, body = deliver(platform.client(), delivery)
-    assert (status, body["error"]) == (503, "webhook_secret_missing")
+    assert (status, body["error"]) == (503, ErrorCode.WEBHOOK_SECRET_MISSING)
     assert "message" in body
     for entry in (
         {"secret": platform.webhook_secret, "scope": "everything", "environmentIds": [None]},
@@ -361,23 +378,28 @@ def test_secrets_that_cannot_be_read_answer_503(platform: Platform) -> None:
     ):
         platform.secrets_body = {"secrets": [entry]}
         fresh = platform.client()
-        assert deliver(fresh, delivery) == (503, {"error": "webhook_secrets_unavailable"}), entry
+        assert deliver(fresh, delivery) == (
+            503,
+            {"error": ErrorCode.WEBHOOK_SECRETS_UNAVAILABLE},
+        ), entry
 
 
 def test_explicit_secrets_skip_the_platform_lookup(platform: Platform) -> None:
     client = platform.client(webhook_secrets=[SECRET])
     received: list[WebhookEvent] = []
-    client.on(EventType.SUBSCRIPTION_CREATED)(received.append)
-    delivery = platform.sign_webhook("subscription.created", {}, secret=SECRET)
+    client.on(WebhookEventType.SUBSCRIPTION_CREATED)(received.append)
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, secret=SECRET)
     assert deliver(client, delivery)[0] == 200
     assert "/v1/runtime/webhook-secrets" not in platform.calls
     assert len(received) == 1
-    assert deliver(client, platform.sign_webhook("subscription.created", {}))[0] == 401
+    assert (
+        deliver(client, platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}))[0] == 401
+    )
 
 
 def test_client_errors_are_typed() -> None:
-    error = FartherShoreError(Code.ROUTE_UNKNOWN, "no", details={"routeId": "r"})
-    assert error.to_response() == (403, {"routeId": "r", "error": "route_unknown"})
+    error = FartherShoreError(ErrorCode.ROUTE_UNKNOWN, "no", details={"routeId": "r"})
+    assert error.to_response() == (403, {"routeId": "r", "error": ErrorCode.ROUTE_UNKNOWN})
     assert str(error) == "route_unknown: no"
 
 
@@ -386,7 +408,7 @@ def test_a_failed_secrets_read_is_not_repeated_for_every_delivery(
 ) -> None:
     clock.now = time.time()
     client = platform.client(_now=clock)
-    delivery = platform.sign_webhook("subscription.created", {})
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
     platform.fail["/v1/runtime/webhook-secrets"] = HTTPResponse(status=503)
     for _ in range(5):
         assert deliver(client, delivery)[0] == 503
@@ -398,7 +420,7 @@ def test_a_failed_secrets_read_is_not_repeated_for_every_delivery(
 
 def test_a_delivery_that_cannot_be_authentic_costs_no_platform_call(platform: Platform) -> None:
     client = platform.client()
-    stale = platform.sign_webhook("subscription.created", {}, at=time.time() - 3600)
+    stale = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, at=time.time() - 3600)
     assert deliver(client, stale) == (401, {"error": "timestamp_out_of_tolerance"})
     assert deliver(client, stale, headers={}) == (400, {"error": "missing_headers"})
     assert platform.count("/v1/runtime/webhook-secrets") == 0
@@ -410,12 +432,12 @@ def test_an_async_handler_runs_when_the_blocking_entry_is_called_inside_a_loop(
     client = platform.client()
     received: list[str] = []
 
-    @client.on(EventType.SUBSCRIPTION_CREATED)
+    @client.on(WebhookEventType.SUBSCRIPTION_CREATED)
     async def handler(event: WebhookEvent[Any]) -> None:
         await asyncio.sleep(0)
         received.append(event.id)
 
-    delivery = platform.sign_webhook("subscription.created", {})
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
 
     async def main() -> int:
         return deliver(client, delivery)[0]
@@ -441,7 +463,7 @@ def test_an_unknown_event_observer_that_returns_a_failing_coroutine_is_still_ack
 
 def test_a_delivery_id_that_is_not_text_is_refused_not_raised(platform: Platform) -> None:
     client = platform.client()
-    delivery = platform.sign_webhook("subscription.created", {})
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
     headers = {**delivery.headers, "webhook-id": "msg_\udcff"}
     assert deliver(client, delivery, headers=headers) == (401, {"error": "no_matching_signature"})
 
@@ -467,8 +489,10 @@ def test_deliveries_that_arrive_during_a_secret_refresh_wait_for_it(platform: Pl
             release.wait(5)
         return platform.transport(request)
 
-    client = platform.client(transport=slow)
-    assert deliver(client, platform.sign_webhook("subscription.created", {}))[0] == 200
+    client = platform.client(http_client=slow)
+    assert (
+        deliver(client, platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}))[0] == 200
+    )
     rotated = "fswh_" + base64.b64encode(b"r" * 32).decode()
     platform.secrets_body = {
         "secrets": [{"secret": rotated, "scope": "all", "environmentIds": [None]}],
@@ -477,7 +501,7 @@ def test_deliveries_that_arrive_during_a_secret_refresh_wait_for_it(platform: Pl
     statuses: list[int] = []
 
     def send() -> None:
-        delivery = platform.sign_webhook("subscription.created", {}, secret=rotated)
+        delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, secret=rotated)
         statuses.append(deliver(client, delivery)[0])
 
     threads = [threading.Thread(target=send) for _ in range(3)]

@@ -122,7 +122,7 @@ def test_wire_text_round_trips_bytes_that_are_not_utf8() -> None:
     assert _wire.to_bytes(raw.decode("utf-8", "surrogateescape")) == raw
 
 
-def test_secret_key_kind() -> None:
-    assert _wire.secret_key_kind("fsrt_live_x") == "live"
-    assert _wire.secret_key_kind("fsrt_test_x") == "test"
-    assert _wire.secret_key_kind("sk_live_x") is None
+def test_is_secret_key() -> None:
+    assert _wire.is_secret_key("fsrt_live_x")
+    assert _wire.is_secret_key("fsrt_test_x")
+    assert not _wire.is_secret_key("sk_live_x")

@@ -10,12 +10,13 @@ import pytest
 from conftest import CALLER, Clock, Platform, load
 from farthershore_backend import (
     Client,
-    EventType,
+    ErrorCode,
     FartherShoreError,
     HTTPResponse,
     ReconcileResult,
     WebhookClaim,
     WebhookClaimState,
+    WebhookEventType,
     is_portal_session,
 )
 from farthershore_backend._routes import (
@@ -311,8 +312,10 @@ def test_a_repeated_delivery_runs_its_handler_once(platform: Platform) -> None:
     store = Store()
     client = platform.client(webhook_store=store)
     handled: list[str] = []
-    client.on(EventType.SUBSCRIPTION_CREATED)(lambda event: handled.append(event.id))
-    delivery = platform.sign_webhook("subscription.created", {"subscriptionId": "sub_1"})
+    client.on(WebhookEventType.SUBSCRIPTION_CREATED)(lambda event: handled.append(event.id))
+    delivery = platform.sign_webhook(
+        WebhookEventType.SUBSCRIPTION_CREATED, {"subscriptionId": "sub_1"}
+    )
     assert deliver(client, delivery) == (200, {"ok": True, "kind": "handled", "id": delivery.id})
     assert deliver(client, delivery) == (200, {"ok": True, "kind": "duplicate", "id": delivery.id})
     assert handled == [delivery.id]
@@ -322,8 +325,8 @@ def test_a_repeated_delivery_runs_its_handler_once(platform: Platform) -> None:
 def test_without_a_store_every_delivery_runs_its_handler(platform: Platform) -> None:
     client = platform.client()
     handled: list[str] = []
-    client.on(EventType.SUBSCRIPTION_CREATED)(lambda event: handled.append(event.id))
-    delivery = platform.sign_webhook("subscription.created", {})
+    client.on(WebhookEventType.SUBSCRIPTION_CREATED)(lambda event: handled.append(event.id))
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
     deliver(client, delivery)
     deliver(client, delivery)
     assert handled == [delivery.id] * 2
@@ -334,13 +337,13 @@ def test_a_failed_handler_releases_its_lease_for_the_retry(platform: Platform) -
     client = platform.client(webhook_store=store)
     attempts: list[int] = []
 
-    @client.on(EventType.PAYMENT_FAILED)
+    @client.on(WebhookEventType.PAYMENT_FAILED)
     def flaky(event: Any) -> None:
         attempts.append(1)
         if len(attempts) == 1:
             raise RuntimeError("database is down")
 
-    delivery = platform.sign_webhook("payment.failed", {})
+    delivery = platform.sign_webhook(WebhookEventType.PAYMENT_FAILED, {})
     assert deliver(client, delivery)[0] == 500
     assert deliver(client, delivery) == (200, {"ok": True, "kind": "handled", "id": delivery.id})
     assert deliver(client, delivery)[1]["kind"] == "duplicate"
@@ -352,8 +355,8 @@ def test_a_delivery_already_being_handled_asks_for_a_retry(platform: Platform) -
     store = Store()
     client = platform.client(webhook_store=store)
     handled: list[str] = []
-    client.on(EventType.SUBSCRIPTION_CREATED)(lambda event: handled.append(event.id))
-    delivery = platform.sign_webhook("subscription.created", {})
+    client.on(WebhookEventType.SUBSCRIPTION_CREATED)(lambda event: handled.append(event.id))
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
     store.leases[delivery.id] = "someone-else"
     assert deliver(client, delivery) == (503, {"error": "in_flight", "id": delivery.id})
     assert handled == [] and store.settled == []
@@ -363,10 +366,13 @@ def test_a_store_that_cannot_answer_asks_for_a_retry(platform: Platform) -> None
     store = Store()
     client = platform.client(webhook_store=store)
     handled: list[str] = []
-    client.on(EventType.SUBSCRIPTION_CREATED)(lambda event: handled.append(event.id))
-    delivery = platform.sign_webhook("subscription.created", {})
+    client.on(WebhookEventType.SUBSCRIPTION_CREATED)(lambda event: handled.append(event.id))
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
     store.fail = True
-    assert deliver(client, delivery) == (503, {"error": "store_unavailable", "id": delivery.id})
+    assert deliver(client, delivery) == (
+        503,
+        {"error": ErrorCode.STORE_UNAVAILABLE, "id": delivery.id},
+    )
     assert handled == []
     store.fail, store.saturated = False, True
     assert deliver(client, delivery)[1]["kind"] == "handled"
@@ -376,7 +382,10 @@ def test_a_store_that_cannot_answer_asks_for_a_retry(platform: Platform) -> None
 def test_ignored_and_unknown_events_are_remembered_too(platform: Platform) -> None:
     store = Store()
     client = platform.client(webhook_store=store)
-    for event_type, kind in (("payment.failed", "ignored"), ("invoice.new", "unknown_type")):
+    for event_type, kind in (
+        (WebhookEventType.PAYMENT_FAILED, "ignored"),
+        ("invoice.new", "unknown_type"),
+    ):
         delivery = platform.sign_webhook(event_type, {})
         assert deliver(client, delivery)[1]["kind"] == kind
         assert deliver(client, delivery)[1]["kind"] == "duplicate"
@@ -386,7 +395,7 @@ def test_an_unauthentic_delivery_never_reaches_the_store(platform: Platform) -> 
     store = Store()
     client = platform.client(webhook_store=store)
     other = "fswh_" + base64.b64encode(b"o" * 32).decode()
-    forged = platform.sign_webhook("subscription.created", {}, secret=other)
+    forged = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, secret=other)
     assert deliver(client, forged)[0] == 401
     assert store.leases == {} and store.settled == []
 
@@ -396,16 +405,16 @@ def test_an_async_store_and_handler_work_from_both_worlds(platform: Platform) ->
     client = platform.client(webhook_store=store)
     handled: list[str] = []
 
-    @client.on(EventType.SUBSCRIPTION_CREATED)
+    @client.on(WebhookEventType.SUBSCRIPTION_CREATED)
     async def handle(event: Any) -> None:
         handled.append(event.id)
 
-    first = platform.sign_webhook("subscription.created", {})
+    first = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
     assert deliver(client, first)[1]["kind"] == "handled"
     assert deliver(client, first)[1]["kind"] == "duplicate"
 
     async def main() -> None:
-        second = platform.sign_webhook("subscription.created", {})
+        second = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
         for kind in ("handled", "duplicate"):
             response = await client.handle_webhook_async("POST", second.headers, second.body)
             assert response.body["kind"] == kind
@@ -420,12 +429,12 @@ def test_concurrent_copies_of_one_delivery_run_the_handler_once(platform: Platfo
     handled: list[str] = []
     gate = threading.Event()
 
-    @client.on(EventType.SUBSCRIPTION_CREATED)
+    @client.on(WebhookEventType.SUBSCRIPTION_CREATED)
     def slow(event: Any) -> None:
         gate.wait(5)
         handled.append(event.id)
 
-    delivery = platform.sign_webhook("subscription.created", {})
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
     client.ready()
     statuses: list[int] = []
 
@@ -458,8 +467,10 @@ def test_sync_verification_is_safe_under_threads(platform: Platform) -> None:
                     code = "ok"
                 except FartherShoreError as error:
                     code = error.code
+                if request is not repeated:
+                    code = "fresh:" + code
                 with lock:
-                    outcomes.append(code if request is repeated else "fresh:" + code)
+                    outcomes.append(code)
             if index == 0:
                 client._bootstrap.refresh()
 
@@ -469,6 +480,6 @@ def test_sync_verification_is_safe_under_threads(platform: Platform) -> None:
     for thread in threads:
         thread.join()
     assert outcomes.count("ok") == 1
-    assert outcomes.count("replayed_nonce") == 12 * 25 - 1
+    assert outcomes.count(ErrorCode.REPLAYED_NONCE) == 12 * 25 - 1
     assert outcomes.count("fresh:ok") == 12 * 25
     assert platform.count("/.well-known/jwks.json") == 1

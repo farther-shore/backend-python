@@ -18,7 +18,7 @@ import pytest
 import reference_apps
 import servers
 from conftest import load
-from farthershore_backend.testing import FakePlatform, member
+from farthershore_backend.testing import Caller, FakePlatform, member
 
 SUITE = load("adapter-conformance.json")
 CALLER = member(SUITE["caller"]["org"], SUITE["caller"]["subject"], *SUITE["caller"]["permissions"])
@@ -115,16 +115,22 @@ def test_conformance(target: Target, case: dict[str, Any]) -> None:
             server.close()
 
     try:
-        body = (
-            b"a" * request["bodyBytes"]
-            if "bodyBytes" in request
-            else (request.get("body", "").encode())
-        )
-        path = request["path"] + (f"?{request['query']}" if request.get("query") else "")
+        body = request.get("body", "").encode()
+        if "bodyBytes" in request:
+            body = b"a" * request["bodyBytes"]
+        path = request["path"]
+        if request.get("query"):
+            path += f"?{request['query']}"
         headers: dict[str, str] = {}
         if "contentType" in request:
             headers["Content-Type"] = request["contentType"]
         signing = request["signing"]
+        caller: Caller | None = CALLER
+        if signing == "valid-no-caller":
+            caller = None
+        signed_body = None
+        if "signedBody" in request:
+            signed_body = request["signedBody"].encode()
         if signing != "none":
             headers.update(
                 platform.sign(
@@ -132,8 +138,8 @@ def test_conformance(target: Target, case: dict[str, Any]) -> None:
                     path,
                     body=body,
                     content_type=request.get("contentType"),
-                    caller=None if signing == "valid-no-caller" else CALLER,
-                    signed_body=request["signedBody"].encode() if "signedBody" in request else None,
+                    caller=caller,
+                    signed_body=signed_body,
                 )
             )
         disconnect = request.get("disconnectAfterFirstChunk", False)

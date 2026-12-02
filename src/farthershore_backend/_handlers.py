@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal, TypeVar, Union, overload
 
-from ._webhook_events import EventType
-from ._webhooks import Receiver, WebhookEvent, WebhookHandler
+from ._vocabulary import WebhookEventType
+from ._webhook_events import WebhookEvent
+from ._webhooks import Receiver, WebhookHandler
 from .webhooks import (
     BalanceData,
     CustomerCreatedData,
@@ -33,70 +34,73 @@ class WebhookHandlers:
 
     @overload
     def on(
-        self, event_type: Literal[EventType.SUBSCRIPTION_CREATED]
+        self, event_type: Literal[WebhookEventType.SUBSCRIPTION_CREATED]
     ) -> _Registrar[SubscriptionCreatedData]: ...
 
     @overload
     def on(
-        self, event_type: Literal[EventType.SUBSCRIPTION_UPDATED]
+        self, event_type: Literal[WebhookEventType.SUBSCRIPTION_UPDATED]
     ) -> _Registrar[SubscriptionUpdatedData]: ...
 
     @overload
     def on(
-        self, event_type: Literal[EventType.SUBSCRIPTION_CANCELED]
+        self, event_type: Literal[WebhookEventType.SUBSCRIPTION_CANCELED]
     ) -> _Registrar[SubscriptionCanceledData]: ...
 
     @overload
     def on(
-        self, event_type: Literal[EventType.PAYMENT_SUCCEEDED, EventType.PAYMENT_FAILED]
+        self,
+        event_type: Literal[WebhookEventType.PAYMENT_SUCCEEDED, WebhookEventType.PAYMENT_FAILED],
     ) -> _Registrar[PaymentData]: ...
 
     @overload
     def on(
-        self, event_type: Literal[EventType.ENTITLEMENT_CHANGED]
+        self, event_type: Literal[WebhookEventType.ENTITLEMENT_CHANGED]
     ) -> _Registrar[EntitlementChangedData]: ...
 
     @overload
     def on(
-        self, event_type: Literal[EventType.USAGE_THRESHOLD_REACHED]
+        self, event_type: Literal[WebhookEventType.USAGE_THRESHOLD_REACHED]
     ) -> _Registrar[UsageThresholdReachedData]: ...
 
     @overload
     def on(
-        self, event_type: Literal[EventType.BALANCE_LOW, EventType.BALANCE_EXHAUSTED]
+        self, event_type: Literal[WebhookEventType.BALANCE_LOW, WebhookEventType.BALANCE_EXHAUSTED]
     ) -> _Registrar[BalanceData]: ...
 
     @overload
     def on(
-        self, event_type: Literal[EventType.CUSTOMER_CREATED]
+        self, event_type: Literal[WebhookEventType.CUSTOMER_CREATED]
     ) -> _Registrar[CustomerCreatedData]: ...
 
     @overload
     def on(
-        self, event_type: Literal[EventType.CUSTOMER_DELETED]
+        self, event_type: Literal[WebhookEventType.CUSTOMER_DELETED]
     ) -> _Registrar[CustomerDeletedData]: ...
 
     @overload
     def on(
         self,
         event_type: Literal[
-            EventType.CUSTOMER_MEMBER_ADDED,
-            EventType.CUSTOMER_MEMBER_UPDATED,
-            EventType.CUSTOMER_MEMBER_REMOVED,
+            WebhookEventType.CUSTOMER_MEMBER_ADDED,
+            WebhookEventType.CUSTOMER_MEMBER_UPDATED,
+            WebhookEventType.CUSTOMER_MEMBER_REMOVED,
         ],
     ) -> _Registrar[CustomerMemberData]: ...
 
     @overload
-    def on(self, event_type: Literal[EventType.WEBHOOK_TEST]) -> _Registrar[WebhookTestData]: ...
+    def on(
+        self, event_type: Literal[WebhookEventType.WEBHOOK_TEST]
+    ) -> _Registrar[WebhookTestData]: ...
 
-    def on(self, event_type: EventType) -> Any:
+    def on(self, event_type: WebhookEventType) -> Any:
         """Register a handler for a platform webhook event.
 
         The middleware answers ``POST /_fs/webhooks`` itself. It verifies
         each delivery, then calls the handler registered for its type::
 
-            @fs.on(EventType.SUBSCRIPTION_CREATED)
-            def provision(event):
+            @fs.on(WebhookEventType.SUBSCRIPTION_CREATED)
+            def provision(event: WebhookEvent[SubscriptionCreatedData]) -> None:
                 ...
 
         For a known event type, ``event.data`` is typed; see
@@ -107,9 +111,10 @@ class WebhookHandlers:
         The platform delivers at least once, so make the handler safe to
         repeat on ``event.id``.
         """
-        if not isinstance(event_type, EventType):
+        if not isinstance(event_type, WebhookEventType):
             raise TypeError(
-                "event_type must be an EventType, such as EventType.SUBSCRIPTION_CREATED"
+                "event_type must be a WebhookEventType, such as "
+                "WebhookEventType.SUBSCRIPTION_CREATED"
             )
 
         def register(handler: WebhookHandler) -> WebhookHandler:

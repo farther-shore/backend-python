@@ -10,10 +10,10 @@ import pytest
 from conftest import CALLER, Platform
 from farthershore_backend import (
     MAX_BODY_BYTES,
-    Code,
-    EventType,
+    ErrorCode,
     FartherShoreError,
     Usage,
+    WebhookEventType,
     require_principal,
     wsgi,
 )
@@ -52,7 +52,9 @@ def environ(
     **sign: Any,
 ) -> dict[str, Any]:
     path, _, query = target.partition("?")
-    headers = platform.sign(method, target, body=body, **sign) if signed else {}
+    headers: dict[str, str] = {}
+    if signed:
+        headers = platform.sign(method, target, body=body, **sign)
     headers.update(extra or {})
     env: dict[str, Any] = {
         "REQUEST_METHOD": method,
@@ -65,7 +67,9 @@ def environ(
     }
     for name, value in headers.items():
         key = name.upper().replace("-", "_")
-        env[key if key in ("CONTENT_TYPE", "CONTENT_LENGTH") else "HTTP_" + key] = value
+        if key not in ("CONTENT_TYPE", "CONTENT_LENGTH"):
+            key = "HTTP_" + key
+        env[key] = value
     return env
 
 
@@ -154,7 +158,7 @@ def test_a_body_over_the_limit_is_not_buffered() -> None:
 def test_an_unsigned_request_is_refused_without_buffering_its_body(platform: Platform) -> None:
     large = environ(platform, body=b"x" * (1024 * 1024), signed=False)
     exchange, body = run(FartherShoreMiddleware(ok, platform.client()), large)
-    assert (exchange.code, json.loads(body)) == (401, {"error": "missing_signature"})
+    assert (exchange.code, json.loads(body)) == (401, {"error": ErrorCode.MISSING_SIGNATURE})
     assert exchange.header_map()["Content-Type"] == "application/json; charset=utf-8"
     assert large["wsgi.input"].tell() == 0
     assert platform.calls == []
@@ -175,7 +179,7 @@ def test_a_declared_length_over_the_ceiling_is_refused_without_reading(
     env["CONTENT_LENGTH"] = str(MAX_BODY_BYTES + 1)
     env["wsgi.input"] = io.BytesIO(b"x" * 10)
     exchange, body = run(FartherShoreMiddleware(ok, platform.client()), env)
-    assert (exchange.code, json.loads(body)) == (413, {"error": "body_too_large"})
+    assert (exchange.code, json.loads(body)) == (413, {"error": ErrorCode.BODY_TOO_LARGE})
     assert env["wsgi.input"].tell() == 0
 
 
@@ -203,7 +207,7 @@ def test_the_handler_sees_the_context_and_no_platform_headers(platform: Platform
         return ok(env, start_response)
 
     env = environ(platform, body=b'{"q":1}', caller=CALLER, extra={"x-custom": "1"})
-    run(FartherShoreMiddleware(app, platform.client()), env)
+    run(FartherShoreMiddleware(app, client=platform.client()), env)
     assert seen["platform"] == []
     assert seen["context"].principal.org_id == "org-1"
     assert (seen["body"], seen["custom"]) == (b'{"q":1}', "1")
@@ -211,12 +215,12 @@ def test_the_handler_sees_the_context_and_no_platform_headers(platform: Platform
 
 def test_usage_headers_replace_any_the_app_set_itself(platform: Platform) -> None:
     def app(env: Any, start_response: Any) -> Any:
-        require_principal(get_context(env)).report(Usage("calls", {"calls": 1}))
+        require_principal(get_context(env)).report(Usage(meter="calls", values={"calls": 1}))
         start_response("200 OK", [("X-Fs-Metering", "forged"), ("X-Other", "kept")])
         return [b""]
 
     exchange, _ = run(
-        FartherShoreMiddleware(app, platform.client()), environ(platform, caller=CALLER)
+        FartherShoreMiddleware(app, client=platform.client()), environ(platform, caller=CALLER)
     )
     names = [name for name, _ in exchange.headers]
     assert names.count("x-fs-metering") == 1 and "X-Fs-Metering" not in names
@@ -229,7 +233,7 @@ def test_usage_reported_after_start_response_is_delivered(platform: Platform) ->
 
     def app(env: Any, start_response: Any) -> Any:
         start_response("200 OK", [])
-        require_principal(get_context(env)).report(Usage("calls", {"calls": 1}))
+        require_principal(get_context(env)).report(Usage(meter="calls", values={"calls": 1}))
         return [b"ok"]
 
     exchange, _ = run(FartherShoreMiddleware(app, client), environ(platform, caller=CALLER))
@@ -249,17 +253,17 @@ def test_an_error_raised_before_the_response_is_answered(platform: Platform) -> 
         exchange, body = run(
             FartherShoreMiddleware(handler, platform.client()), environ(platform, caller=CALLER)
         )
-        assert (exchange.code, json.loads(body)) == (403, {"error": "permission_denied"})
+        assert (exchange.code, json.loads(body)) == (403, {"error": ErrorCode.PERMISSION_DENIED})
 
 
 def test_an_error_raised_after_the_response_started_propagates(platform: Platform) -> None:
     def app(env: Any, start_response: Any) -> Any:
         start_response("200 OK", [])
         yield b"partial"
-        raise FartherShoreError(Code.PERMISSION_DENIED, "late", status=403)
+        raise FartherShoreError(ErrorCode.PERMISSION_DENIED, "late")
 
     exchange = Exchange()
-    result = FartherShoreMiddleware(app, platform.client())(
+    result = FartherShoreMiddleware(app, client=platform.client())(
         environ(platform, caller=CALLER), exchange.start_response
     )
     with pytest.raises(FartherShoreError):
@@ -277,7 +281,7 @@ def test_start_response_passes_exc_info_and_write_through(platform: Platform) ->
             start_response("500 Internal Server Error", [], sys.exc_info())
         return [b""]
 
-    exchange, body = run(FartherShoreMiddleware(app, platform.client()), environ(platform))
+    exchange, body = run(FartherShoreMiddleware(app, client=platform.client()), environ(platform))
     assert exchange.starts == 2
     assert exchange.exc_info is not None and exchange.exc_info[0] is RuntimeError
     assert body == b"written"
@@ -300,7 +304,7 @@ def test_the_meter_is_settled_once_when_the_body_is_closed(platform: Platform) -
     tracked = Tracked()
 
     def app(env: Any, start_response: Any) -> Any:
-        get_context(env).meter_stream().add(Usage("tokens", {"output_tokens": 3}))
+        get_context(env).meter_stream().add(Usage(meter="tokens", values={"output_tokens": 3}))
         start_response("200 OK", [])
         return tracked
 
@@ -322,7 +326,7 @@ def test_the_meter_is_settled_when_the_server_drops_the_body_without_closing_it(
     client = platform.client()
 
     def app(env: Any, start_response: Any) -> Any:
-        get_context(env).meter_stream().add(Usage("tokens", {"output_tokens": 2}))
+        get_context(env).meter_stream().add(Usage(meter="tokens", values={"output_tokens": 2}))
         start_response("200 OK", [])
         return Tracked()
 
@@ -340,7 +344,7 @@ def test_an_app_that_fails_still_settles_its_meter(platform: Platform) -> None:
     client = platform.client()
 
     def app(env: Any, start_response: Any) -> Any:
-        get_context(env).meter_stream().add(Usage("tokens", {"output_tokens": 1}))
+        get_context(env).meter_stream().add(Usage(meter="tokens", values={"output_tokens": 1}))
         start_response("200 OK", [])
         raise RuntimeError("boom")
 
@@ -356,8 +360,8 @@ def test_an_app_that_refuses_before_responding_still_settles_its_meter(
     client = platform.client()
 
     def app(env: Any, start_response: Any) -> Any:
-        get_context(env).meter_stream().add(Usage("tokens", {"output_tokens": 4}))
-        raise FartherShoreError(Code.PERMISSION_DENIED, "no", status=403)
+        get_context(env).meter_stream().add(Usage(meter="tokens", values={"output_tokens": 4}))
+        raise FartherShoreError(ErrorCode.PERMISSION_DENIED, "no")
 
     exchange, _ = run(FartherShoreMiddleware(app, client), environ(platform, caller=CALLER))
     assert exchange.code == 403
@@ -375,7 +379,7 @@ def test_already_verified_requests_pass_through(platform: Platform) -> None:
 def test_webhooks_are_answered_by_the_middleware(platform: Platform) -> None:
     client = platform.client()
     received: list[str] = []
-    client.on(EventType.SUBSCRIPTION_CREATED)(lambda event: received.append(event.id))
+    client.on(WebhookEventType.SUBSCRIPTION_CREATED)(lambda event: received.append(event.id))
     reached: list[str] = []
 
     def app(env: Any, start_response: Any) -> Any:
@@ -383,7 +387,7 @@ def test_webhooks_are_answered_by_the_middleware(platform: Platform) -> None:
         return ok(env, start_response)
 
     middleware = FartherShoreMiddleware(app, client)
-    delivery = platform.sign_webhook("subscription.created", {})
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
     env = environ(
         platform,
         "POST",
@@ -397,11 +401,11 @@ def test_webhooks_are_answered_by_the_middleware(platform: Platform) -> None:
     assert received == [delivery.id]
 
     exchange, body = run(middleware, environ(platform, "GET", "/_fs/webhooks", signed=False))
-    assert (exchange.code, json.loads(body)) == (405, {"error": "method_not_allowed"})
+    assert (exchange.code, json.loads(body)) == (405, {"error": ErrorCode.METHOD_NOT_ALLOWED})
     assert exchange.header_map()["Allow"] == "POST"
 
     big = environ(platform, "POST", "/_fs/webhooks", body=b"x" * (1024 * 1024 + 1), signed=False)
     exchange, body = run(middleware, big)
-    assert (exchange.code, json.loads(body)) == (413, {"error": "payload_too_large"})
+    assert (exchange.code, json.loads(body)) == (413, {"error": ErrorCode.PAYLOAD_TOO_LARGE})
     assert big["wsgi.input"].tell() == 0
     assert reached == []

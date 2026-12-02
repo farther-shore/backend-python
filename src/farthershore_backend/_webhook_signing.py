@@ -17,38 +17,19 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from ._values import Value
+from . import _names
+from ._errors import WebhookVerificationError
+from ._vocabulary import WebhookVerificationReason
 
-ID_HEADER = "webhook-id"
-TIMESTAMP_HEADER = "webhook-timestamp"
-SIGNATURE_HEADER = "webhook-signature"
-EVENT_HEADER = "x-fs-webhook-event"
 TOLERANCE_SECONDS = 300
 SECRET_PREFIX = "fswh_"
+# The prefix of a Standard Webhooks secret, also accepted.
+_STANDARD_SECRET_PREFIX = "whsec_"
+# The scheme version of a signature: "v1,<base64 HMAC>".
+_SIGNATURE_VERSION = "v1,"
 
 _TIMESTAMP = re.compile(r"[0-9]{1,12}")
 _NOT_BASE64 = re.compile(r"[^A-Za-z0-9+/]")
-
-
-class WebhookVerificationReason(Value):
-    """Why a webhook delivery failed verification."""
-
-    MISSING_HEADERS = "missing_headers"
-    INVALID_TIMESTAMP = "invalid_timestamp"
-    TIMESTAMP_OUT_OF_TOLERANCE = "timestamp_out_of_tolerance"
-    NO_MATCHING_SIGNATURE = "no_matching_signature"
-
-
-class WebhookVerificationError(Exception):
-    """A webhook delivery failed its signature or timestamp check.
-
-    Attributes:
-        reason: Why.
-    """
-
-    def __init__(self, reason: WebhookVerificationReason) -> None:
-        super().__init__(reason)
-        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -81,8 +62,8 @@ def secret_key_bytes(secret: str) -> bytes:
     """
     if secret.startswith(SECRET_PREFIX):
         key = _decode_base64(secret[len(SECRET_PREFIX) :])
-    elif secret.startswith("whsec_"):
-        key = _decode_base64(secret[len("whsec_") :])
+    elif secret.startswith(_STANDARD_SECRET_PREFIX):
+        key = _decode_base64(secret[len(_STANDARD_SECRET_PREFIX) :])
     else:
         key = secret.encode("utf-8")
     if not key:
@@ -102,13 +83,14 @@ def sign_webhook(
     if not secrets:
         raise ValueError("at least one secret is required")
     signatures = [
-        "v1," + base64.b64encode(_mac(secret_key_bytes(s), delivery_id, timestamp, body)).decode()
+        _SIGNATURE_VERSION
+        + base64.b64encode(_mac(secret_key_bytes(s), delivery_id, timestamp, body)).decode()
         for s in secrets
     ]
     return {
-        ID_HEADER: delivery_id,
-        TIMESTAMP_HEADER: str(timestamp),
-        SIGNATURE_HEADER: " ".join(signatures),
+        _names.HEADER_WEBHOOK_ID: delivery_id,
+        _names.HEADER_WEBHOOK_TIMESTAMP: str(timestamp),
+        _names.HEADER_WEBHOOK_SIGNATURE: " ".join(signatures),
     }
 
 
@@ -116,9 +98,9 @@ def signed_fields(
     headers: Mapping[str, str], now: float, tolerance_seconds: int
 ) -> tuple[str, int, str]:
     """Return the delivery id, timestamp and signatures, checked without a secret."""
-    delivery_id = headers.get(ID_HEADER)
-    timestamp_raw = headers.get(TIMESTAMP_HEADER)
-    signature_raw = headers.get(SIGNATURE_HEADER)
+    delivery_id = headers.get(_names.HEADER_WEBHOOK_ID)
+    timestamp_raw = headers.get(_names.HEADER_WEBHOOK_TIMESTAMP)
+    signature_raw = headers.get(_names.HEADER_WEBHOOK_SIGNATURE)
     if not delivery_id or not timestamp_raw or not signature_raw:
         raise WebhookVerificationError(WebhookVerificationReason.MISSING_HEADERS)
     if not _TIMESTAMP.fullmatch(timestamp_raw):
@@ -139,7 +121,9 @@ def matching_secrets(
     """Return the delivery id, its timestamp and the secrets that verify it."""
     delivery_id, timestamp, signature_raw = signed_fields(headers, now, tolerance_seconds)
     presented = [
-        _decode_base64(entry[3:]) for entry in signature_raw.split(" ") if entry.startswith("v1,")
+        _decode_base64(entry[len(_SIGNATURE_VERSION) :])
+        for entry in signature_raw.split(" ")
+        if entry.startswith(_SIGNATURE_VERSION)
     ]
     matching: list[str] = []
     for secret in secrets:
@@ -188,9 +172,14 @@ def verify_webhook(
         WebhookVerificationError: The delivery is not authentic or not
             recent.
     """
-    raw = body.encode("utf-8") if isinstance(body, str) else bytes(body)
+    if isinstance(body, str):
+        raw = body.encode("utf-8")
+    else:
+        raw = bytes(body)
+    if now is None:
+        now = time.time()
     delivery_id, timestamp, _ = matching_secrets(
-        raw, lower(headers), secrets, time.time() if now is None else now, tolerance_seconds
+        raw, lower(headers), secrets, now, tolerance_seconds
     )
     return WebhookDelivery(
         id=delivery_id, signed_at=datetime.fromtimestamp(timestamp, tz=timezone.utc)

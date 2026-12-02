@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from farthershore_backend import ErrorCode
 from farthershore_backend.testing import FakePlatform, member
 
 CALLER = member("org-1", "user-1")
@@ -100,7 +101,10 @@ def test_requests_verify_and_usage_rides_the_response(server: Server) -> None:
     }
     assert server.platform.header_usage(dict(response.getheaders())) == {"calls": {"calls": 1}}
     connection, unsigned = server.request("POST", "/v1/echo", b"{}", headers={"X": "1"})
-    assert (unsigned.status, json.loads(unsigned.read())) == (401, {"error": "missing_signature"})
+    assert (unsigned.status, json.loads(unsigned.read())) == (
+        401,
+        {"error": ErrorCode.MISSING_SIGNATURE},
+    )
     connection.close()
 
 
