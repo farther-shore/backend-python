@@ -22,7 +22,7 @@ VECTORS = load("permission-vectors.json")
 
 
 def test_vector_counts() -> None:
-    assert len(VECTORS["permissionSatisfies"]) == 1242
+    assert len(VECTORS["permissionSatisfies"]) == 1266
     assert len(VECTORS["routePermission"]) == 121
 
 
@@ -120,3 +120,24 @@ def test_member_and_service_subjects(platform: Platform, client: Client, clock) 
     assert (wrong.value.code, wrong.value.status) == (ErrorCode.MEMBER_SUBJECT_REQUIRED, 403)
     with pytest.raises(FartherShoreError):
         require_member(None)
+
+
+@pytest.mark.parametrize("token", ["", "reports", ":read", "reports:", "*:read", "*:*"])
+def test_malformed_permissions_are_inert(token: str) -> None:
+    assert not permission_satisfies(token, ["*", token])
+    assert not permission_satisfies("reports:*", [token])
+
+
+def test_non_string_permissions_are_inert() -> None:
+    for token in [None, False, 7, {}, []]:
+        assert not permission_satisfies(token, ["*"])  # type: ignore[arg-type]
+        assert not permission_satisfies("reports:*", [token])  # type: ignore[list-item]
+        assert permission_satisfies(
+            "reports:read",
+            [token, "reports:read"],  # type: ignore[list-item]
+        )
+
+
+def test_first_colon_separates_the_verb() -> None:
+    assert permission_satisfies("reports:*", ["reports:read:detail"])
+    assert not permission_satisfies("reports:read:detail", ["reports:read"])

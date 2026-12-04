@@ -26,32 +26,38 @@ def permission_satisfies(required: str, granted: Iterable[str]) -> bool:
 
     A permission is satisfied by the global ``"*"`` grant, by the exact key,
     or by ``"<subject>:*"``. A required ``"<subject>:*"`` is satisfied by any
-    grant on that subject.
+    valid grant on that subject. Malformed requirements are denied and
+    malformed grants are ignored.
 
     This is the pure rule. Use :func:`has_permission` to check a request: it
     also denies a request that has no permission set at all.
     """
     if isinstance(granted, (str, bytes)):
         raise TypeError("granted must be a collection of permissions, not one string")
-    grants: Iterable[str] = granted
-    if not isinstance(granted, (tuple, list, set, frozenset)):
-        grants = tuple(granted)
-    if _WILDCARD in grants or required in grants:
-        return True
-    index = required.find(":")
-    if index <= 0 or index >= len(required) - 1:
+    if not isinstance(required, str):
         return False
-    subject = required[:index]
-    # A literal "*" subject never takes the subject-wildcard rule: only the
-    # bare "*" grant is global.
-    if subject == _WILDCARD:
+    required_parts = _permission_parts(required)
+    if required != _WILDCARD and required_parts is None:
         return False
-    if f"{subject}:{_WILDCARD}" in grants:
-        return True
-    if required[index + 1 :] == _WILDCARD:
-        prefix = subject + ":"
-        return any(permission.startswith(prefix) for permission in grants)
+    for grant in granted:
+        if not isinstance(grant, str):
+            continue
+        if grant == _WILDCARD:
+            return True
+        grant_parts = _permission_parts(grant)
+        if required_parts is not None and grant_parts is not None:
+            subject, verb = required_parts
+            grant_subject, grant_verb = grant_parts
+            if subject == grant_subject and (verb == _WILDCARD or grant_verb in (_WILDCARD, verb)):
+                return True
     return False
+
+
+def _permission_parts(token: str) -> tuple[str, str] | None:
+    subject, separator, verb = token.partition(":")
+    if not separator or not subject or subject == _WILDCARD or not verb:
+        return None
+    return subject, verb
 
 
 def route_permission(subject: str, method: str) -> str:

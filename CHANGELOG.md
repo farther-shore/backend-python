@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.2.1
+
+### Fixed
+
+- A malformed permission token now means nothing: a requirement such as `a:` (empty verb), `*:read` (starred subject) or the empty string is denied, and a malformed or non-string grant satisfies nothing. The same rule now holds in every SDK.
+
 ## 0.2.0
 
 The API now reads the same as the other Farther Shore backend SDKs. Breaking
