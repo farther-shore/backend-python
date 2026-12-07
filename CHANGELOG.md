@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.2.2
+
+### Fixed
+
+- The `fastapi` extra caps `opentelemetry-api` below 1.46, whose logging API change breaks FastAPI's own logger setup.
+
 ## 0.2.1
 
 ### Fixed

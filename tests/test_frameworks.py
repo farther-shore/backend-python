@@ -3,6 +3,8 @@
 import asyncio
 import http.client
 import json
+import subprocess
+import sys
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
@@ -77,6 +79,33 @@ def test_flask_form_parsing_still_works() -> None:
 
 
 # --- FastAPI and Starlette -------------------------------------------------
+
+
+def test_fastapi_fresh_import_and_request_with_warnings_as_errors() -> None:
+    """An uncached import catches deprecated telemetry and test-client APIs."""
+    code = """
+from fastapi import FastAPI
+from starlette.testclient import TestClient
+from farthershore_backend.fastapi import FartherShoreMiddleware
+
+app = FastAPI()
+
+@app.get('/healthz')
+def health():
+    return {'ok': True}
+
+with TestClient(app) as client:
+    response = client.get('/healthz')
+    assert response.status_code == 200, response.text
+    assert response.json() == {'ok': True}
+"""
+    result = subprocess.run(
+        [sys.executable, "-W", "error", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_fastapi_test_client() -> None:

@@ -33,7 +33,10 @@ classifiers = [
 dependencies = ["cryptography>=42"]
 
 [project.optional-dependencies]
-fastapi = ["fastapi>=0.115"]
+# FastAPI imports opentelemetry._logs and uses its positional get_logger API.
+# OTel 1.46 deprecates that import and breaks that call; keep the supported
+# API until FastAPI migrates: https://github.com/fastapi/fastapi/discussions/16870.
+fastapi = ["fastapi>=0.115", "opentelemetry-api>=1.44,<1.46"]
 starlette = ["starlette>=0.40"]
 flask = ["flask>=3.0"]
 django = ["django>=4.2"]
@@ -50,6 +53,7 @@ dev = [
   "build>=1.2",
   "django>=4.2",
   "fastapi>=0.115",
+  "opentelemetry-api>=1.44,<1.46",
   "flask>=3.0",
   "httpx2>=2",
   "mypy==2.4.1",
