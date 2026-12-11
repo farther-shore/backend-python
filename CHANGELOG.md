@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.2.3
+
+### Documentation
+
+- Added a README warning noting that this SDK is currently broken and not suitable for production use until platform signatures v2 support lands.
+
 ## 0.2.2
 
 ### Fixed
