@@ -229,3 +229,97 @@ class WebhookEventType(Value):
     CUSTOMER_MEMBER_REMOVED = "customer.member.removed"
     WEBHOOK_TEST = "webhook.test"
     """Sent when a test delivery is requested."""
+
+
+class ProductEventErrorCode(Value):
+    """A product analytics validation or delivery failure."""
+
+    INVALID_EVENT_ID = "invalid_event_id"
+    INVALID_EVENT_NAME = "invalid_event_name"
+    INVALID_EVENT_PROPERTY = "invalid_event_property"
+    INVALID_EVENT_TIME = "invalid_event_time"
+    TOO_MANY_EVENTS = "too_many_events"
+    EVENTS_TOO_LARGE = "events_too_large"
+    MISSING_CUSTOMER = "missing_customer"
+    INVALID_SIGNATURE = "invalid_signature"
+    INVALID_BATCH = "invalid_batch"
+
+
+PRODUCT_EVENTS_VERSION = 1
+PRODUCT_EVENT_ID_DOMAIN = "farthershore:product-event-id:v1\n"
+PRODUCT_EVENTS_SIGNING_DOMAIN = "farthershore:product-events:v1\n"
+USAGE_SIGNING_INFO = b"fs-usage-signing-v1"
+PRODUCT_EVENT_BASE32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+PRODUCT_EVENTS_PATH = "/v1/events"
+PRODUCT_EVENTS_METHOD = "POST"
+PRODUCT_EVENTS_KEY_ID = "x-fs-events-key-id"
+PRODUCT_EVENTS_SIGNATURE = "x-fs-events-signature"
+PRODUCT_EVENTS_CONTENT_TYPE = "content-type"
+PRODUCT_EVENTS_JSON = "application/json"
+# ECMAScript String.trim whitespace, matching the wire contract's key/customer rules.
+PRODUCT_EVENT_WHITESPACE = (
+    "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
+class ProductCostErrorCode(Value):
+    """A product cost validation or delivery failure."""
+
+    INVALID_COST_ID = "invalid_event_id"
+    INVALID_COST_CATEGORY = "invalid_cost_category"
+    INVALID_COST_QUANTITY = "invalid_cost_quantity"
+    INVALID_COST_AMOUNT = "invalid_cost_amount"
+    INVALID_COST_CURRENCY = "invalid_cost_currency"
+    INVALID_COST_TIME = "invalid_event_time"
+    TOO_MANY_COSTS = "too_many_costs"
+    COSTS_TOO_LARGE = "costs_too_large"
+    MISSING_CUSTOMER = "missing_customer"
+    INVALID_SIGNATURE = "invalid_signature"
+    INVALID_BATCH = "invalid_batch"
+
+
+PRODUCT_COSTS_VERSION: Final = 1
+PRODUCT_COST_ID_DOMAIN: Final = "farthershore:product-cost-id:v1\n"
+COSTS: Final = "costs"
+COSTS_VERSION: Final = "costsVersion"
+CATEGORY: Final = "category"
+PROVIDER: Final = "provider"
+MODEL: Final = "model"
+QUANTITIES: Final = "quantities"
+AMOUNT: Final = "amount"
+CURRENCY: Final = "currency"
+REQUEST_ID: Final = "requestId"
+REQUEST_ID_INPUT: Final = "request_id"
+ID: Final = "id"
+CUSTOMER: Final = "customer"
+AT: Final = "at"
+DEDUPE_KEY: Final = "dedupe_key"
+COST_PRICING_REPORTED: Final = "reported"
+COST_PRICING_QUANTITIES_PREFIX: Final = "quantities:"
+ACCEPTED: Final = "accepted"
+REJECTED: Final = "rejected"
+INDEX: Final = "index"
+CODE: Final = "code"
+MESSAGE: Final = "message"
+
+# Product analytics validation limits, pinned to the shared vocabulary.
+PRODUCT_EVENT_IN_BAND_COUNT = 20
+PRODUCT_EVENT_IN_BAND_BYTES = 8192
+PRODUCT_EVENT_BATCH_COUNT = 500
+PRODUCT_EVENT_BATCH_BYTES = 262144
+PRODUCT_EVENT_NAME_CHARS = 64
+PRODUCT_EVENT_PROPERTY_KEY_CHARS = 128
+PRODUCT_EVENT_PROPERTY_STRING_CHARS = 256
+PRODUCT_EVENT_PROPERTIES_BYTES = 2048
+PRODUCT_COST_IN_BAND_COUNT = 20
+PRODUCT_COST_IN_BAND_BYTES = 4096
+PRODUCT_COST_BATCH_COUNT = 500
+PRODUCT_COST_BATCH_BYTES = 262144
+PRODUCT_COST_CATEGORY_CHARS = 64
+PRODUCT_COST_PROVIDER_CHARS = 128
+PRODUCT_COST_MODEL_CHARS = 128
+PRODUCT_COST_QUANTITY_KEY_CHARS = 64
+PRODUCT_COST_QUANTITY_COUNT = 4
+PRODUCT_COST_REQUEST_ID_CHARS = 128

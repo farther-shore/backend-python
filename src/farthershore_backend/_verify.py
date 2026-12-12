@@ -14,6 +14,7 @@ from ._nonce import RefreshLimiter
 from ._platform import Config, Environment, WouldBlock
 from ._usage import ResponseHeaders
 from ._vocabulary import EnvironmentKind, ErrorCode
+from ._warnings import _safe_warn
 
 _INTEGER = re.compile(r"[+-]?[0-9]{1,19}")
 _INT64_MAX = 2**63 - 1
@@ -261,8 +262,8 @@ class _Refresher:
             try:
                 self._result.append(self._refresh())
             except FartherShoreError as error:
-                self._logger.warning("configuration refresh failed: %s", error)
                 self._result.append(None)
+                _safe_warn(self._logger.warning, "configuration refresh failed: %s", error)
         return self._result[0]
 
 
@@ -377,7 +378,8 @@ def _check_route(
     shown_age = "<unknown>"
     if age is not None:
         shown_age = f"{round(age)}s"
-    logger.warning(
+    _safe_warn(
+        logger.warning,
         "signed route-id %r is not served by this backend (signed policyVersion=%s, "
         "cached policyVersion=%s, bootstrap age=%s)",
         route_id,

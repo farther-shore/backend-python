@@ -53,7 +53,8 @@ from ._permissions import (
 from ._platform import Environment
 from ._routes import ReconcileResult
 from ._status import HealthReport, ReplayProtection
-from ._usage import ReportResult, ResponseHeaders, StreamMeter, Usage
+from ._stream_meter import StreamMeter
+from ._usage import ReportResult, ResponseHeaders, Usage
 from ._verify import IncomingRequest
 from ._version import __version__
 from ._vocabulary import (

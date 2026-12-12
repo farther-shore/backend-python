@@ -286,7 +286,7 @@ fs = Client()
 
 @fs.on(WebhookEventType.SUBSCRIPTION_CREATED)
 def provision(event):
-    create_workspace(event.data["subscriptionId"], idempotency_key=event.id)
+    create_workspace(event.data["subscriptionId"], dedupe_key=event.id)
 
 
 @fs.on(WebhookEventType.PAYMENT_FAILED)
@@ -623,7 +623,8 @@ database: separate environments do not replace checking who the caller is.
 
 ## Errors
 
-Every error the SDK raises is a `FartherShoreError`:
+Request verification, usage, configuration and webhook errors derive from
+`FartherShoreError`:
 
 ```text
 FartherShoreError                    code, status, message

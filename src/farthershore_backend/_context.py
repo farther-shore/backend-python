@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 
 from ._claims import Principal, SignedContext
 from ._platform import Environment
-from ._usage import Reporter, ReportResult, StreamMeter, Usage
+from ._product_events import Properties
+from ._stream_meter import StreamMeter
+from ._usage import Reporter, ReportResult, Usage
+from ._warnings import _safe_warn
 
 
 class Context:
@@ -188,6 +191,39 @@ class Context:
         """
         return self._reporter.report(usage)
 
+    def _track(
+        self,
+        name: str,
+        properties: Properties | None = None,
+        *,
+        dedupe_key: str | None = None,
+        at: int | None = None,
+    ) -> None:
+        self._reporter.track(name, properties, dedupe_key=dedupe_key, at=at)
+
+    def _cost(
+        self,
+        category: str,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        quantities: Mapping[str, int | float] | None = None,
+        amount: str | None = None,
+        currency: str | None = None,
+        at: int | None = None,
+        dedupe_key: str | None = None,
+    ) -> None:
+        self._reporter.cost(
+            category,
+            provider=provider,
+            model=model,
+            quantities=quantities,
+            amount=amount,
+            currency=currency,
+            at=at,
+            dedupe_key=dedupe_key,
+        )
+
     async def report_async(self, *usage: Usage) -> ReportResult:
         """Like :meth:`report`, without blocking the event loop."""
         step = self._reporter.prepare(usage)
@@ -212,9 +248,13 @@ class Context:
         with self._meter_lock:
             if self._meter is None:
                 self._meter = StreamMeter(self._reporter, self._stream_warning)
-                if self._stream_warning and self._on_stream_warning:
-                    self._on_stream_warning(self._stream_warning)
-            return self._meter
+                warning = self._stream_warning
+            else:
+                warning = None
+            meter = self._meter
+        if warning:
+            _safe_warn(self._on_stream_warning, warning)
+        return meter
 
     def finish(self) -> None:
         """Report stream usage that was added but never reported.
@@ -229,6 +269,7 @@ class Context:
             meter = self._meter
         if meter is not None and not meter.ended:
             self._settle(meter, self._reporter.headers_open())
+        self._reporter.finish()
 
     def discard(self) -> None:
         """Drop usage reported for a response that was never sent.
@@ -243,9 +284,10 @@ class Context:
         if meter is not None:
             dropped = meter.discard() or dropped
         if dropped and self._on_stream_warning:
-            self._on_stream_warning(
+            _safe_warn(
+                self._on_stream_warning,
                 "the request failed before its response started, so the usage it "
-                "reported is not recorded"
+                "reported is not recorded",
             )
 
 

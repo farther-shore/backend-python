@@ -20,6 +20,7 @@ MAX_LINES = 650
 # What each module may import from this package. A module missing from this
 # table fails the check, so a new module has to be placed deliberately.
 CORE = {
+    "_warnings": set(),
     "_version": set(),
     "_values": set(),
     "_vocabulary": {"_values"},
@@ -35,10 +36,29 @@ CORE = {
     "_webhook_store": {"_vocabulary"},
     "_claims": {"_wire", "_vocabulary"},
     "_nonce": {"_wire"},
-    "_usage": {"_names", "_wire", "_errors", "_vocabulary"},
+    "_product_analytics_id": {"_vocabulary"},
+    "_product_costs": {"_errors", "_vocabulary", "_product_analytics_id"},
+    "_product_events": {
+        "_errors",
+        "_vocabulary",
+        "_http",
+        "_wire",
+        "_product_analytics_id",
+        "_product_costs",
+    },
+    "_request_analytics": {"_product_events", "_product_costs", "_vocabulary"},
+    "_stream_meter": {"_usage", "_errors", "_vocabulary", "_warnings"},
+    "_usage": {
+        "_names",
+        "_wire",
+        "_errors",
+        "_vocabulary",
+        "_product_events",
+        "_request_analytics",
+    },
     "_platform": {"_names", "_wire", "_errors", "_http", "_environments", "_vocabulary"},
     "_webhook_events": {"_platform", "_vocabulary"},
-    "_context": {"_claims", "_platform", "_usage"},
+    "_context": {"_claims", "_platform", "_usage", "_product_events", "_stream_meter"},
     "_permissions": {"_names", "_claims", "_errors", "_context", "_vocabulary"},
     "_verify": {
         "_names",
@@ -71,6 +91,7 @@ CORE = {
     },
     "_handlers": {"_vocabulary", "_webhook_events", "_webhooks", "webhooks"},
     "_client": {
+        "_stream_meter",
         "_names",
         "_verify",
         "_wire",
@@ -107,6 +128,9 @@ CORE["__init__"] = set(CORE) - {"__init__", "_names", "_options", "adapter", "te
 
 # Framework adapters are built on the public API alone: the package's exported
 # names, the adapter toolkit, and the two protocol-level middlewares.
+for _module in ("_usage", "_product_events", "_context", "_client", "_verify", "_webhooks"):
+    CORE[_module].add("_warnings")
+
 ADAPTERS = {
     "asgi": ({"adapter"}, set()),
     "wsgi": ({"adapter"}, set()),
@@ -241,7 +265,13 @@ def test_the_library_never_prints_exits_or_swallows(name: str) -> None:
         if isinstance(node, ast.ExceptHandler):
             assert node.type is not None, f"{name}:{node.lineno} catches everything"
             only_passes = all(isinstance(statement, ast.Pass) for statement in node.body)
-            assert not only_passes, f"{name}:{node.lineno} swallows an error"
+            allowed = name == "_warnings" and any(
+                isinstance(function, ast.FunctionDef)
+                and function.name == "_safe_warn"
+                and node in ast.walk(function)
+                for function in tree.body
+            )
+            assert not only_passes or allowed, f"{name}:{node.lineno} swallows an error"
         if isinstance(node, ast.Call) and ast.unparse(node.func).endswith("suppress"):
             broad = {ast.unparse(argument) for argument in node.args} & {
                 "Exception",
@@ -397,3 +427,24 @@ def test_wire_words_are_spelled_only_in_the_constants_modules(path: Path) -> Non
         and (node.value in words or header.fullmatch(node.value))
     ]
     assert spelled == [], f"{path.name} spells wire words inline: {spelled}"
+
+
+def test_builder_warning_sinks_only_run_through_safe_warn() -> None:
+    for name, tree in modules().items():
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            called = ast.unparse(node.func)
+            direct = called.endswith((".warning", "._on_warn", "._on_stream_warning"))
+            if name != "wsgi":
+                direct = direct or called.endswith(
+                    ("logger.error", "logger.exception", "logger.debug")
+                )
+            assert not direct, f"{name}:{node.lineno} invokes a warning sink directly"
+    helper = modules()["_warnings"]
+    boundaries = [
+        node
+        for node in ast.walk(helper)
+        if isinstance(node, ast.FunctionDef) and node.name == "_safe_warn"
+    ]
+    assert len(boundaries) == 1

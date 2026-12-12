@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-import json
 import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -11,8 +9,12 @@ from types import MappingProxyType
 from typing import Any, Protocol
 
 from . import _names, _wire
+from . import _vocabulary as v
 from ._errors import ReportError, UsageError
-from ._vocabulary import ErrorCode, Transport
+from ._product_events import Properties, compact
+from ._request_analytics import RequestAnalytics
+from ._vocabulary import PRODUCT_EVENTS_VERSION, ErrorCode, Transport
+from ._warnings import _defer_warnings, _safe_warn
 
 MEASUREMENTS_VERSION = 1
 _MAX_UNITS_ENTRIES = 16
@@ -288,14 +290,26 @@ def meter_totals(measurements: Sequence[Measurement]) -> dict[str, int]:
 
 
 def dumps(value: Any) -> bytes:
-    return json.dumps(value, separators=(",", ":")).encode("ascii")
+    return compact(value, ascii_only=True).encode("ascii")
+
+
+_REPORTER_TRANSITIONS = {
+    "open": {
+        "stamp": "stamped",
+        "enqueue": "post_stream_pending",
+        "finish": "open",
+        "discard": "open",
+    },
+    "stamped": {"stamp": "stamped", "finish": "stamped", "discard": "open"},
+    "post_stream_pending": {"flush": "finalized", "finish": "post_stream_pending"},
+    "finalized": {"finish": "finalized"},
+}
 
 
 class Reporter:
     """Carries one request's usage to the platform.
 
-    A request uses exactly one transport: response headers while they are
-    still open, otherwise a single post-stream delivery.
+    Uses response headers while open, otherwise one post-stream delivery.
     """
 
     def __init__(
@@ -307,20 +321,33 @@ class Reporter:
         response: ResponseHeaders | None,
         deliver: Deliver,
         submit: Callable[[Callable[[], Any]], Future[Any]],
+        on_warn: Callable[[str], None] | None = None,
     ) -> None:
         self._secret_key = secret_key
         self._method = method.upper()
         self._path = path
         self._response = response
         self._deliver = deliver
+        self._on_warn = on_warn
         self.submit = submit
         self._lock = threading.Lock()
+        self._analytics = RequestAnalytics(self, on_warn)
         self._stamped: list[Measurement] = []
         self._stamped_units: dict[str, str] | None = None
-        self._delivered = False
+        self._phase = "open"
+        self._pending_measurements: list[Measurement] = []
+        self._pending_units: dict[str, str] | None = None
+        self._pending_result: Future[ReportResult] = Future()
+
+    def _transition(self, event: str) -> None:
+        self._phase = _REPORTER_TRANSITIONS[self._phase].get(event, self._phase)
 
     def headers_open(self) -> bool:
-        return self._response is not None and not self._delivered and self._response.is_open()
+        return (
+            self._response is not None
+            and self._phase in ("open", "stamped")
+            and self._response.is_open()
+        )
 
     def prepare(self, usage: Sequence[Usage]) -> ReportResult | Callable[[], ReportResult]:
         """Validate and stamp the usage, or return the call that delivers it."""
@@ -349,7 +376,7 @@ class Reporter:
         with self._lock:
             if self._stamp(measurements, units):
                 return ReportResult(Transport.RESPONSE_HEADERS)
-            if self._delivered:
+            if self._phase == "finalized":
                 raise ReportError(
                     "this request already delivered its usage after the response started; "
                     "pass every Usage to one report call, or use the stream meter"
@@ -364,13 +391,52 @@ class Reporter:
                     "usage units alone cannot be delivered after the response starts; report "
                     "them before the response starts, or together with a measurement"
                 )
-            self._delivered = True
+            if self._phase == "post_stream_pending":
+                if self._pending_measurements and any(
+                    _dims_of(self._pending_measurements[0]) != _dims_of(m) for m in measurements
+                ):
+                    raise ReportError("one post-stream batch carries one set of dims")
+                combined = merge([*self._pending_measurements, *measurements])
+                meter_totals(combined)
+                combined_units = _sum_units(self._pending_units, units)
+                self._pending_measurements = combined
+                self._pending_units = combined_units
+            else:
+                self._pending_result = Future()
+                self._pending_measurements = measurements
+                self._pending_units = units
+                self._transition("enqueue")
+            result = self._pending_result
 
-        def deliver() -> ReportResult:
-            self._deliver(measurements, units)
-            return ReportResult(Transport.POST_STREAM)
+        return lambda: self._flush(result)
 
-        return deliver
+    def _flush(self, result: Future[ReportResult]) -> ReportResult:
+        with self._lock:
+            batch = None
+            batch_units = None
+            if self._phase == "post_stream_pending":
+                self._transition("flush")
+                batch = self._pending_measurements
+                batch_units = self._pending_units
+                self._pending_measurements = []
+                self._pending_units = None
+        if batch is not None:
+            try:
+                self._deliver(batch, batch_units)
+                result.set_result(ReportResult(Transport.POST_STREAM))
+            except Exception as error:
+                result.set_exception(error)
+                code = None
+                if isinstance(error, ReportError):
+                    code = error.platform_code
+                _safe_warn(
+                    self._on_warn, f"post_stream usage delivery failed: {code or 'delivery_failed'}"
+                )
+        return result.result()
+
+    def owns_failure(self, error: Exception) -> bool:
+        """Whether this error already belongs to the terminal delivery outcome."""
+        return self._pending_result.done() and self._pending_result.exception() is error
 
     def discard(self) -> bool:
         """Forget usage stamped for a response that was never sent.
@@ -379,7 +445,10 @@ class Reporter:
         """
         with self._lock:
             had = bool(self._stamped) or self._stamped_units is not None
+            self._analytics.costs = []
+            self._analytics.events = []
             self._stamped, self._stamped_units = [], None
+            self._transition("discard")
             return had
 
     def report(self, usage: Sequence[Usage]) -> ReportResult:
@@ -388,10 +457,69 @@ class Reporter:
             return step
         return step()
 
-    def _stamp(self, measurements: list[Measurement], units: dict[str, str] | None) -> bool:
+    def track(
+        self,
+        name: str,
+        properties: Properties | None = None,
+        *,
+        dedupe_key: str | None = None,
+        at: int | None = None,
+    ) -> None:
+        """Accumulate analytics on this request."""
+        self._analytics.track(name, properties, dedupe_key=dedupe_key, at=at)
+
+    def cost(self, category: str, **options: Any) -> None:
+        """Accumulate costs on this request."""
+        self._analytics.cost(category, **options)
+
+    def stamp_analytics(
+        self,
+        prepare: Callable[[], tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]],
+    ) -> bool:
+        """Own analytics preparation, phase checking and commit under the response lock."""
+        with self._lock:
+            events, costs = prepare()
+            try:
+                if not self.headers_open():
+                    return False
+                if self._phase != "open" and not self._stamp([], None, events=events, costs=costs):
+                    return False
+            except Exception:
+                return False
+            if events is not None:
+                self._analytics.events = events
+            if costs is not None:
+                self._analytics.costs = costs
+            return True
+
+    def finish(self) -> None:
+        """Warn once if response completion leaves pending analytics unsent."""
+        # Settle under the lock: a concurrent stamp must never see analytics
+        # this finish is about to clear. Builder warnings run after release.
+        with self._lock, _defer_warnings() as warnings:
+            if self._phase != "stamped":
+                self._analytics.warn_unsent()
+                self._analytics.warn_costs()
+            self._transition("finish")
+        for sink, message in warnings:
+            _safe_warn(sink, message)
+
+    def _stamp(
+        self,
+        measurements: list[Measurement],
+        units: dict[str, str] | None,
+        *,
+        events: list[dict[str, Any]] | None = None,
+        costs: list[dict[str, Any]] | None = None,
+    ) -> bool:
         """Write the request's whole usage so far onto the response headers."""
         response = self._response
-        if response is None or self._delivered or not self._secret_key or not response.is_open():
+        if (
+            response is None
+            or self._phase not in ("open", "stamped")
+            or not self._secret_key
+            or not response.is_open()
+        ):
             return False
         if self._stamped and any(
             _dims_of(self._stamped[0]) != _dims_of(measurement) for measurement in measurements
@@ -407,192 +535,34 @@ class Reporter:
             payload["measurements"] = everything
         if all_units is not None:
             payload["unitsConsumed"] = all_units
-        body = dumps(payload)
-        if not response.set(
-            {
-                _names.HEADER_METERING: body.decode("ascii"),
-                _names.HEADER_METERING_SIGNATURE: _wire.hmac_base64url(body, self._secret_key),
-                _names.HEADER_METERING_TOKEN: self._secret_key,
-            }
-        ):
+        all_events = self._analytics.events
+        if events is not None:
+            all_events = events
+        if not everything and all_units is None:
             return False
+        if all_events:
+            payload["eventsVersion"] = PRODUCT_EVENTS_VERSION
+            payload["events"] = all_events
+        all_costs = self._analytics.costs
+        if costs is not None:
+            all_costs = costs
+        if all_costs:
+            payload[v.COSTS_VERSION] = v.PRODUCT_COSTS_VERSION
+            payload[v.COSTS] = all_costs
+        body = dumps(payload)
+        headers = self._compute_headers(body)
+        if not headers or not response.set(headers):
+            return False
+        self._transition("stamp")
         self._stamped, self._stamped_units = everything, all_units
         return True
 
-
-class StreamMeter:
-    """Accumulates the usage of a response produced over time.
-
-    Get one from :meth:`Context.meter_stream`. It is safe to use from more
-    than one thread.
-    """
-
-    def __init__(self, reporter: Reporter, warning: str | None) -> None:
-        self._reporter = reporter
-        self._warning = warning
-        # Held only to read or change the totals, never across a delivery.
-        self._lock = threading.Lock()
-        self._finished = threading.Event()
-        self._totals: dict[str, dict[str, int]] = {}
-        self._dims: dict[str, str] | None = None
-        self._units: dict[str, str] | None = None
-        self._done = False
-        self._result: ReportResult | None = None
-        self._error: Exception | None = None
-
-    @property
-    def ended(self) -> bool:
-        """Whether the meter has ended."""
-        with self._lock:
-            return self._done
-
-    @property
-    def warning(self) -> str | None:
-        """Set when the route does not declare post-stream billing.
-
-        Usage reported after the response starts would not be recorded.
-        """
-        return self._warning
-
-    def add(self, usage: Usage) -> None:
-        """Accumulate usage.
-
-        Raises:
-            UsageError: The usage is malformed, its ``dims`` differ from usage
-                added earlier, or the meter has already ended.
-        """
-        with self._lock:
-            if self._done:
-                raise UsageError(
-                    ErrorCode.INVALID_METER_VALUE,
-                    "add was called after the stream meter ended; this request's usage has "
-                    "already been reported",
-                )
-            if not isinstance(usage, Usage):
-                raise UsageError(ErrorCode.INVALID_METER_KEY, "add takes a Usage value")
-            if not usage._units_only():
-                measurement = _validate_measurement(usage)
-                dims = _dims_of(measurement)
-                if self._dims is not None and self._dims != dims:
-                    raise UsageError(
-                        ErrorCode.INVALID_METER_VALUE,
-                        "every measurement on one request carries the same dims",
-                    )
-                meter = measurement[_METER]
-                if meter not in self._totals and len(self._totals) >= _MAX_MEASUREMENTS:
-                    raise UsageError(
-                        ErrorCode.INVALID_METER_VALUE,
-                        f"one request may report at most {_MAX_MEASUREMENTS} meters",
-                    )
-                totals = self._totals.get(meter, {})
-                added = sum(measurement[_VALUES].values())
-                if sum(totals.values()) + added > _MAX_SAFE_INTEGER:
-                    raise UsageError(
-                        ErrorCode.INVALID_METER_VALUE,
-                        f"the running total of {meter!r} exceeds 2^53-1",
-                    )
-                units = _sum_units(self._units, usage.units_consumed)
-                self._dims = dims
-                self._totals[meter] = totals
-                for measure, value in measurement[_VALUES].items():
-                    totals[measure] = totals.get(measure, 0) + value
-                self._units = units
-            elif usage.units_consumed is not None:
-                self._units = _sum_units(self._units, usage.units_consumed)
-
-    def end(self) -> ReportResult:
-        """Report everything added so far, once.
-
-        Later calls return the first call's result, or raise its error.
-        Returning from the handler without calling ``end`` is fine: the
-        middleware ends the meter.
-
-        Raises:
-            ReportError: The usage could not be recorded.
-        """
-        usage = self._close()
-        if usage is None:
-            return self._outcome()
-        if not usage:
-            return self._complete(lambda: ReportResult(Transport.POST_STREAM))
-        return self._complete(lambda: self._reporter.report(usage))
-
-    async def end_async(self) -> ReportResult:
-        """Like :meth:`end`, without blocking the event loop."""
-        usage = self._close()
-        if usage is None:
-            if self._finished.is_set():
-                return self._outcome()
-            return await asyncio.to_thread(self._outcome)
-        if not usage:
-            return self._complete(lambda: ReportResult(Transport.POST_STREAM))
-        try:
-            step = self._reporter.prepare(usage)
-        except (ReportError, UsageError) as error:
-            failure = error
-            return self._complete(lambda: _raise(failure))
-        if isinstance(step, ReportResult):
-            return self._complete(lambda: step)
-        # The delivery runs to its end even if this task is cancelled.
-        delivery = self._reporter.submit(lambda: self._complete(step))
-        result: ReportResult = await asyncio.shield(asyncio.wrap_future(delivery))
-        return result
-
-    def _close(self) -> list[Usage] | None:
-        """End the meter and return its totals, or ``None`` if it had ended."""
-        with self._lock:
-            if self._done:
-                return None
-            self._done = True
-            usage = [
-                Usage(meter=meter, values=values, dims=self._dims or None)
-                for meter, values in self._totals.items()
-            ]
-            if self._units is not None:
-                usage.append(Usage(units_consumed=self._units))
-            return usage
-
-    def _complete(self, run: Callable[[], ReportResult]) -> ReportResult:
-        try:
-            self._result = run()
-        except (ReportError, UsageError) as error:
-            self._error = error
-        finally:
-            self._finished.set()
-        return self._outcome()
-
-    def _outcome(self) -> ReportResult:
-        self._finished.wait()
-        if self._error is not None:
-            raise self._error
-        assert self._result is not None
-        return self._result
-
-    def discard(self) -> bool:
-        """End the meter without reporting, for a response that was never sent.
-
-        Returns whether it held any usage.
-        """
-        with self._lock:
-            if self._done:
-                return False
-            self._done = True
-            self._error = ReportError("the response was never sent, so its usage is not recorded")
-            self._finished.set()
-            return bool(self._totals) or self._units is not None
-
-    def abort(self) -> ReportResult:
-        """End the meter when the stream stops early.
-
-        Usage already added is still reported: the caller received that
-        output.
-        """
-        return self.end()
-
-    async def abort_async(self) -> ReportResult:
-        """Like :meth:`abort`, without blocking the event loop."""
-        return await self.end_async()
-
-
-def _raise(error: Exception) -> ReportResult:
-    raise error
+    def _compute_headers(self, body: bytes) -> dict[str, str]:
+        signature = _wire.hmac_base64url(body, self._secret_key)
+        if not signature:
+            return {}
+        return {
+            _names.HEADER_METERING: body.decode("ascii"),
+            _names.HEADER_METERING_SIGNATURE: signature,
+            _names.HEADER_METERING_TOKEN: self._secret_key,
+        }

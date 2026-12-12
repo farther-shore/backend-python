@@ -14,7 +14,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from . import _names
-from ._vocabulary import ErrorCode, Transport, WebhookVerificationReason, status_for_code
+from ._vocabulary import (
+    ErrorCode,
+    ProductCostErrorCode,
+    ProductEventErrorCode,
+    Transport,
+    WebhookVerificationReason,
+    status_for_code,
+)
 
 
 class FartherShoreError(Exception):
@@ -40,22 +47,24 @@ class FartherShoreError(Exception):
             raised for. It is not sent in the response.
     """
 
-    code: ErrorCode | None
+    code: ErrorCode | ProductEventErrorCode | ProductCostErrorCode | None
     status: int | None
 
     def __init__(
         self,
-        code: ErrorCode,
+        code: ErrorCode | ProductEventErrorCode | ProductCostErrorCode,
         message: str,
         *,
         details: Mapping[str, str] | None = None,
         required_permission: str | None = None,
     ) -> None:
-        if not isinstance(code, ErrorCode):
+        if not isinstance(code, (ErrorCode, ProductEventErrorCode, ProductCostErrorCode)):
             raise TypeError("code must be an ErrorCode")
         super().__init__(f"{code}: {message}")
         self.code = code
-        self.status = status_for_code(code)
+        self.status = None
+        if isinstance(code, ErrorCode):
+            self.status = status_for_code(code)
         self.message = message
         self.details: Mapping[str, str] = dict(details or {})
         self.required_permission = required_permission

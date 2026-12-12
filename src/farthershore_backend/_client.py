@@ -34,15 +34,16 @@ from ._platform import (
 )
 from ._routes import ReconcileResult, reconcile
 from ._status import HealthReport, ReplayProtection
+from ._stream_meter import StreamMeter
 from ._usage import (
     Measurement,
     Reporter,
-    StreamMeter,
     dumps,
 )
 from ._verify import Checked, IncomingRequest
 from ._version import __version__
 from ._vocabulary import SECRET_KEY_ENV, ErrorCode, ReplayMode
+from ._warnings import _active_warning, _safe_warn, _WarningWork
 from ._webhook_store import WebhookResponse, WebhookStore
 from ._webhooks import Authorization, Receiver
 
@@ -223,6 +224,7 @@ class Client(WebhookHandlers):
         self._executor_lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
         self._pending: set[Future[Any]] = set()
+        self._warning_pending: set[Future[None]] = set()
         self._closed = False
         self._warming: dict[asyncio.AbstractEventLoop, asyncio.Future[None]] = {}
 
@@ -271,6 +273,7 @@ class Client(WebhookHandlers):
             FartherShoreError: The configuration could not be loaded.
         """
         config = self._bootstrap.get()
+        warning = None
         try:
             if routes is None:
                 return None
@@ -284,12 +287,15 @@ class Client(WebhookHandlers):
                 report_drift=lambda body: self._post_report(_DRIFT_PATH, body),
             )
         except Exception as error:
-            self._logger.warning("the route comparison could not complete: %s", error)
+            warning = error
             return None
         finally:
-            # A process told to stop while it was loading stays "stopping".
             if not self._closed:
                 self._report_health(_READY)
+            if warning is not None:
+                _safe_warn(
+                    self._logger.warning, "the route comparison could not complete: %s", warning
+                )
 
     async def ready_async(
         self, routes: Iterable[tuple[str, str]] | None = None
@@ -353,6 +359,8 @@ class Client(WebhookHandlers):
         """
         with self._executor_lock:
             pending = set(self._pending)
+            if _active_warning() is None:
+                pending.update(self._warning_pending)
             executor, self._executor = self._executor, None
             already_closed, self._closed = self._closed, True
         _, unfinished = wait(pending, timeout=timeout)
@@ -386,7 +394,7 @@ class Client(WebhookHandlers):
                 )
             )
         except Exception as error:
-            self._logger.debug("health status %r was not reported: %s", status, error)
+            _safe_warn(self._logger.debug, "health status %r was not reported: %s", status, error)
 
     def verify_request(self, request: IncomingRequest) -> Context:
         """Verify that a request was signed by the gateway.
@@ -462,9 +470,7 @@ class Client(WebhookHandlers):
             return self._jwks
 
     def _check(self, request: IncomingRequest, blocking: bool) -> tuple[Config, Checked]:
-        # A request with missing or malformed platform headers is refused
-        # before the configuration is loaded, so traffic that did not come
-        # through the gateway never causes a platform call.
+        # Refuse malformed platform headers before loading configuration.
         signed = _verify.read_headers(request.headers)
         _verify.check_age(signed.timestamp, self._now())
         config = self._bootstrap.get(blocking=blocking)
@@ -491,9 +497,7 @@ class Client(WebhookHandlers):
 
     @staticmethod
     def _consume(seen: object) -> None:
-        # The request id is consumed only after every other check, so a
-        # request refused earlier can be retried unchanged, and unsigned
-        # traffic cannot fill the store.
+        # Consume the request id last so earlier refusals can be retried.
         if isinstance(seen, Exception):
             raise FartherShoreError(
                 ErrorCode.REPLAYED_NONCE,
@@ -545,11 +549,16 @@ class Client(WebhookHandlers):
                 response=request.response,
                 deliver=deliver,
                 submit=self._submit,
+                on_warn=self._logger.warning,
             ),
             settle=self._settle,
             stream_warning=warning,
-            on_stream_warning=lambda message: self._logger.warning(
-                "%s (route %s, request %s)", message, checked.route_id, checked.request_id
+            on_stream_warning=lambda message: _safe_warn(
+                self._logger.warning,
+                "%s (route %s, request %s)",
+                message,
+                checked.route_id,
+                checked.request_id,
             ),
         )
         return context
@@ -566,7 +575,15 @@ class Client(WebhookHandlers):
             try:
                 meter.end()
             except Exception as error:
-                self._logger.warning("stream usage was not recorded: %s", error)
+                if not meter._reporter.owns_failure(error):
+                    code = None
+                    if isinstance(error, FartherShoreError):
+                        code = error.code
+                    _safe_warn(
+                        self._logger.warning,
+                        "stream usage was not recorded: %s",
+                        code or "not_recorded",
+                    )
 
         if headers_open:
             run()
@@ -575,6 +592,14 @@ class Client(WebhookHandlers):
 
     def _submit(self, work: Callable[[], Any]) -> Future[Any]:
         """Run work that calls the platform in the background, and track it."""
+        warning_work = _WarningWork(work)
+
+        def settled(finished: Future[Any]) -> None:
+            self._forget(finished)
+            warning_work.emit()
+            with self._executor_lock:
+                self._warning_pending.discard(warning_work.done)
+
         future: Future[Any] | None = None
         with self._executor_lock:
             if not self._closed:
@@ -582,17 +607,17 @@ class Client(WebhookHandlers):
                     self._executor = ThreadPoolExecutor(
                         max_workers=4, thread_name_prefix="farthershore"
                     )
-                future = self._executor.submit(work)
+                future = self._executor.submit(warning_work.run)
                 self._pending.add(future)
+                self._warning_pending.add(warning_work.done)
         if future is not None:
-            future.add_done_callback(self._forget)
+            future.add_done_callback(settled)
             return future
-
-        # After close there is no pool, and the caller may be an event loop:
-        # the work gets a thread of its own, which the interpreter waits for.
         late = ThreadPoolExecutor(max_workers=1, thread_name_prefix="farthershore-late")
         try:
-            return late.submit(work)
+            future = late.submit(warning_work.run)
+            future.add_done_callback(settled)
+            return future
         finally:
             late.shutdown(wait=False)
 

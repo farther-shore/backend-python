@@ -301,3 +301,165 @@ def test_a_usage_keeps_the_maps_it_was_built_with() -> None:
     assert dict(usage.values or {}) == {"input_tokens": 3}
     with pytest.raises(TypeError):
         usage.units_consumed["credits"] = "2"  # type: ignore[index]
+
+
+@pytest.mark.parametrize("status, attempts", [(400, 1), (503, 4), (200, 1)])
+def test_abandoned_post_stream_delivery_warns_once(
+    platform: Platform, clock: Clock, caplog: pytest.LogCaptureFixture, status: int, attempts: int
+) -> None:
+    from test_usage import unavailable
+
+    entered, release = threading.Event(), threading.Event()
+    real = platform.transport
+    sent = 0
+
+    def transport(request: Any) -> Any:
+        nonlocal sent
+        if request.url.endswith("/v1/metering/events"):
+            sent += 1
+            entered.set()
+            assert release.wait(5)
+            if status != 200:
+                return unavailable(status)
+        return real(request)
+
+    client = platform.client(_now=clock, _sleep=lambda _: None, http_client=transport)
+    context, state = verified(platform, client, clock)
+    state.start()
+    caplog.set_level(logging.WARNING, logger="farthershore_backend")
+
+    async def main() -> None:
+        task = asyncio.create_task(context.report_async(CALL))
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        assert await asyncio.to_thread(client.close)
+        await asyncio.sleep(0)
+
+    asyncio.run(main())
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "farthershore_backend" and record.levelno == logging.WARNING
+    ]
+    assert sent == attempts
+    expected = []
+    if status != 200:
+        expected = ["post_stream usage delivery failed: unavailable"]
+    assert warnings == expected
+
+
+@pytest.mark.parametrize("status, attempts", [(400, 1), (503, 4), (0, 4), (200, 1)])
+def test_automatic_finish_delivery_has_one_code_only_warning(
+    platform: Platform, clock: Clock, caplog: pytest.LogCaptureFixture, status: int, attempts: int
+) -> None:
+    from test_usage import unavailable
+
+    real = platform.transport
+    sent = 0
+
+    def transport(request: Any) -> Any:
+        nonlocal sent
+        if request.url.endswith("/v1/metering/events"):
+            sent += 1
+            if status == 0:
+                raise OSError("raw transport detail: secret")
+            if status != 200:
+                return unavailable(status)
+        return real(request)
+
+    logger = logging.getLogger("configured_finish_logger")
+    caplog.set_level(logging.WARNING, logger=logger.name)
+    client = platform.client(
+        _now=clock, _sleep=lambda _: None, http_client=transport, logger=logger
+    )
+    context, state = verified(platform, client, clock)
+    context.meter_stream().add(CALL)
+    state.start()
+    context.finish()
+    assert client.close()
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert sent == attempts
+    expected = []
+    if status != 200:
+        code = "unavailable"
+        if status == 0:
+            code = "delivery_failed"
+        expected = [f"post_stream usage delivery failed: {code}"]
+    assert [record.getMessage() for record in warnings] == expected
+    assert all(record.name == logger.name for record in warnings)
+
+
+def test_automatic_finish_validation_has_one_code_only_warning(
+    platform: Platform, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    logger = logging.getLogger("configured_finish_logger")
+    caplog.set_level(logging.WARNING, logger=logger.name)
+    client = platform.client(_now=clock, logger=logger)
+    context, _ = verified(platform, client, clock)
+    context.report(*(Usage(meter=f"meter_{index}", values={"n": 1}) for index in range(50)))
+    context.meter_stream().add(CALL)
+    context.finish()
+    assert client.close()
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert [record.getMessage() for record in warnings] == [
+        "stream usage was not recorded: invalid_meter_value"
+    ]
+    assert all(record.name == logger.name for record in warnings)
+    assert platform.reports == []
+
+
+def test_automatic_finish_already_stamped_has_one_code_only_warning(
+    platform: Platform, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    logger = logging.getLogger("configured_finish_logger")
+    caplog.set_level(logging.WARNING, logger=logger.name)
+    client = platform.client(_now=clock, logger=logger)
+    context, state = verified(platform, client, clock)
+    context.report(CALL)
+    context.meter_stream().add(CALL)
+    state.start()
+    context.finish()
+    assert client.close()
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert [record.getMessage() for record in warnings] == [
+        "stream usage was not recorded: not_recorded"
+    ]
+    assert all(record.name == logger.name for record in warnings)
+    assert platform.reports == []
+
+
+def test_failed_delivery_warning_runs_after_settlement_and_can_reenter_close(
+    platform: Platform, clock: Clock
+) -> None:
+    from test_usage import unavailable
+
+    observations: list[bool] = []
+    real = platform.transport
+    client: Client
+
+    class RaisingLogger(logging.Logger):
+        def warning(self, message: Any, *args: Any, **kwargs: Any) -> None:
+            assert not client._pending
+            assert context._meter is not None
+            assert context._meter._finished.is_set()
+            observations.append(client.close(timeout=0.01))
+            raise RuntimeError("builder warning failed")
+
+    def transport(request: Any) -> Any:
+        if request.url.endswith("/v1/metering/events"):
+            return unavailable(400)
+        return real(request)
+
+    client = platform.client(_now=clock, http_client=transport, logger=RaisingLogger("builder"))
+    context, state = verified(platform, client, clock)
+    meter = context.meter_stream()
+    meter.add(CALL)
+    state.start()
+    context.finish()
+    assert client.close()
+    assert observations == [True]
+    with pytest.raises(ReportError):
+        meter.end()

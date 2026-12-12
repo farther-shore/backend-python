@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## [Unreleased]
+
+## [0.3.0] - 2026-12-11
+
+- A failed post-stream usage delivery now emits one warning, even if the caller has stopped waiting for the result.
 
 ## 0.2.3
 

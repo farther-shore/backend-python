@@ -56,7 +56,8 @@ class SignedContext:
     """The caller context the gateway attached to a request.
 
     It is authentic because its hash is part of the request signature.
-    ``roles``, ``permissions`` and ``unassigned_product_permissions`` are
+    ``roles``, ``permissions`` and
+    ``unassigned_product_permissions`` are
     ``None`` when the claim was absent and a tuple, possibly empty, when it
     was present. ``environment_id`` is ``None`` for production.
     """

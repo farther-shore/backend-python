@@ -37,7 +37,12 @@ def test_the_standalone_repository_workflows_ship_with_the_source() -> None:
 
 
 def test_the_changelog_names_the_version() -> None:
-    assert f"## {farthershore_backend.__version__}" in (ROOT / "CHANGELOG.md").read_text()
+    headings = re.findall(
+        r"^## \[(\d+\.\d+\.\d+)\] - \d{4}-\d{2}-\d{2}$",
+        (ROOT / "CHANGELOG.md").read_text(),
+        re.M,
+    )
+    assert headings[0] == farthershore_backend.__version__
 
 
 def test_everything_exported_exists() -> None:

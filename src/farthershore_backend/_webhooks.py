@@ -27,6 +27,7 @@ from ._vocabulary import (
     WebhookVerificationReason,
     status_for_code,
 )
+from ._warnings import _safe_warn
 from ._webhook_events import (
     DATA_FIELDS,
     TEST_EVENT,
@@ -225,7 +226,9 @@ class Receiver:
         try:
             _run(self._store.settle, event.id, token, processed)
         except Exception:
-            self._logger.exception("webhook store could not settle delivery %s", event.id)
+            _safe_warn(
+                self._logger.exception, "webhook store could not settle delivery %s", event.id
+            )
 
     async def _settle_async(
         self, event: WebhookEvent[Any], token: str | None, processed: bool
@@ -235,13 +238,16 @@ class Receiver:
         try:
             await _run_async(self._store.settle, event.id, token, processed)
         except Exception:
-            self._logger.exception("webhook store could not settle delivery %s", event.id)
+            _safe_warn(
+                self._logger.exception, "webhook store could not settle delivery %s", event.id
+            )
 
     def _answer_claim(self, claim: Any, event: WebhookEvent[Any]) -> WebhookResponse | str | None:
         """Answer a repeat, or return the lease token to settle afterwards."""
         if not isinstance(claim, WebhookClaim):
             # A store that answers something else cannot be trusted either way.
-            self._logger.error(
+            _safe_warn(
+                self._logger.error,
                 "webhook store returned %s, not a WebhookClaim (delivery %s)",
                 type(claim).__name__,
                 event.id,
@@ -262,11 +268,16 @@ class Receiver:
     def _store_unavailable(self, event: WebhookEvent[Any]) -> WebhookResponse:
         # A store that cannot answer is not a duplicate signal: ask for a
         # redelivery instead of guessing either way.
-        self._logger.exception("webhook store is unavailable (delivery %s)", event.id)
+        _safe_warn(self._logger.exception, "webhook store is unavailable (delivery %s)", event.id)
         return _rejected(ErrorCode.STORE_UNAVAILABLE, event.id)
 
     def _handler_failed(self, event: WebhookEvent[Any]) -> WebhookResponse:
-        self._logger.exception("webhook handler for %s failed (delivery %s)", event.type, event.id)
+        _safe_warn(
+            self._logger.exception,
+            "webhook handler for %s failed (delivery %s)",
+            event.type,
+            event.id,
+        )
         return _rejected(ErrorCode.HANDLER_ERROR, event.id)
 
     def _prepare(
@@ -291,7 +302,7 @@ class Receiver:
                 payload[_names.FIELD_MESSAGE] = error.message
             return WebhookResponse(status=error.status, body=payload)
         except Exception:
-            self._logger.exception("webhook signing secrets could not be loaded")
+            _safe_warn(self._logger.exception, "webhook signing secrets could not be loaded")
             return _rejected(ErrorCode.WEBHOOK_SECRETS_UNAVAILABLE)
 
     def _verify_and_route(
@@ -595,13 +606,13 @@ def _swallow(handler: WebhookHandler, logger: logging.Logger) -> WebhookHandler:
         try:
             await pending
         except Exception:
-            logger.exception("on_unknown handler failed")
+            _safe_warn(logger.exception, "on_unknown handler failed")
 
     def quiet(event: WebhookEvent[Any]) -> Awaitable[None] | None:
         try:
             result = handler(event)
         except Exception:
-            logger.exception("on_unknown handler failed")
+            _safe_warn(logger.exception, "on_unknown handler failed")
             return None
         if inspect.isawaitable(result):
             return quiet_async(result)
