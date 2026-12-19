@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-18
+
+### Added
+
+- `Client.report_background_usage` and `report_background_usage_async` report
+  usage that no request caused, such as a running sandbox or stored data. The
+  result says whether the customer's work should stop and what is left of their
+  balance. Not available yet: this SDK does not yet read the report address from
+  a verified request, so background usage reporting works only in the Node SDK
+  for now.
+
 ## [0.3.0] - 2026-12-11
 
 - A failed post-stream usage delivery now emits one warning, even if the caller has stopped waiting for the result.

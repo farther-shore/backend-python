@@ -91,8 +91,8 @@ class UsageError(FartherShoreError, ValueError):
     """A :class:`Usage` is malformed, or cannot be added to this request.
 
     Attributes:
-        code: ``invalid_meter_key``, ``invalid_meter_value`` or
-            ``invalid_units_consumed``.
+        code: ``invalid_meter_key``, ``invalid_meter_value``,
+            ``invalid_units_consumed`` or ``invalid_background_usage``.
     """
 
 

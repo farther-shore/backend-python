@@ -16,6 +16,7 @@ from types import TracebackType
 from typing import Any
 
 from . import _names, _verify
+from ._background_usage import BackgroundUsageReports
 from ._claims import principal_from_context
 from ._context import CallerContext, Context
 from ._delivery import PostStreamDelivery
@@ -35,11 +36,7 @@ from ._platform import (
 from ._routes import ReconcileResult, reconcile
 from ._status import HealthReport, ReplayProtection
 from ._stream_meter import StreamMeter
-from ._usage import (
-    Measurement,
-    Reporter,
-    dumps,
-)
+from ._usage import Measurement, Reporter, dumps
 from ._verify import Checked, IncomingRequest
 from ._version import __version__
 from ._vocabulary import SECRET_KEY_ENV, ErrorCode, ReplayMode
@@ -64,7 +61,7 @@ _NO_POST_STREAM = (
 )
 
 
-class Client(WebhookHandlers):
+class Client(WebhookHandlers, BackgroundUsageReports):
     """Verifies requests and reports usage for one backend.
 
     Create one at startup and share it: it is safe to use from many threads

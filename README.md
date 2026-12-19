@@ -270,6 +270,52 @@ Under WSGI a server learns that a client went away only when a write fails, so
 a stream that stops writing is settled when the server next writes or closes
 the response.
 
+### Background usage: no request
+
+> **Not available yet.** This SDK does not yet read the report address from a
+> verified request, so its reports cannot reach the platform. Background usage
+> reporting works only in the Node SDK for now.
+
+Some usage has no request behind it: a running sandbox, stored data, a nightly
+job. Declare it in your business with `fs.backgroundUsage()`, save the
+customer's `subscriber_id` and the report address when they start the work, and
+report while it runs:
+
+```python
+from datetime import datetime, timezone
+
+from farthershore_backend import Client, Usage
+
+fs = Client()
+
+
+def report_minute(sandbox):
+    minute = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    result = fs.report_background_usage(
+        Usage(units_consumed={"compute_ms": "60000"}),
+        source="sandbox_compute",
+        subscriber_id=sandbox.subscriber_id,
+        report_url=sandbox.report_url,
+        event_id=f"{sandbox.id}:{minute.isoformat()}",
+        occurred_at=minute,
+    )
+    if result.stop:
+        sandbox.stop()
+```
+
+`report_url` is the report address of one of the customer's requests. The amount
+is the same `Usage` a request reports. It is drawn from the same balance and
+counted against the same limits as the customer's requests. The work has already
+happened, so a report is counted even when nothing is left, and `stop` tells you
+to end the work. `stop_reason` is a `BackgroundUsageStopReason`. The work can
+only stop when a report is answered, so report often.
+
+`ReportError` means the usage is not confirmed. When its `platform_status` is
+`None`, 429 or 5xx, report it again with the same `event_id`, within 7 days of
+`occurred_at`: the same `event_id` never counts twice. Any other status is a
+refusal: keep the report and fix its cause first.
+In async code, await `report_background_usage_async`.
+
 ## Webhooks
 
 Farther Shore tells your backend about events such as a new subscription or a
@@ -692,6 +738,7 @@ except FartherShoreError as error:
 | `invalid_meter_key`           | none   | `UsageError`: a meter, measure or dimension key is malformed.                |
 | `invalid_meter_value`         | none   | `UsageError`: a usage value is malformed, or a request has too many.         |
 | `invalid_units_consumed`      | none   | `UsageError`: a `units_consumed` entry is malformed.                         |
+| `invalid_background_usage`    | none   | A background usage field is missing or malformed.                            |
 | `invalid_configuration`       | none   | `ConfigurationError`: a client option cannot be honoured.                    |
 
 Every other fixed value is a typed `str` enum too: it compares equal to,

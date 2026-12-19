@@ -25,6 +25,7 @@ Framework integrations live in :mod:`farthershore_backend.asgi`,
 Test helpers live in :mod:`farthershore_backend.testing`.
 """
 
+from ._background_usage import BackgroundUsageResult, Balance
 from ._claims import Principal, SignedContext, Subject, decode_context
 from ._client import DEFAULT_API_URL, Client
 from ._context import CallerContext, Context
@@ -60,6 +61,7 @@ from ._version import __version__
 from ._vocabulary import (
     SECRET_KEY_ENV,
     WEBHOOK_PATH,
+    BackgroundUsageStopReason,
     CredentialKind,
     EnvironmentKind,
     ErrorCode,
@@ -85,6 +87,9 @@ __all__ = [
     "SECRET_KEY_ENV",
     "WEBHOOK_PATH",
     "AsyncNonceStore",
+    "BackgroundUsageResult",
+    "BackgroundUsageStopReason",
+    "Balance",
     "CallerContext",
     "Client",
     "ConfigurationError",

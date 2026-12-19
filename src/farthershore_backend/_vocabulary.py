@@ -66,6 +66,7 @@ class ErrorCode(Value):
     INVALID_METER_KEY = "invalid_meter_key"
     INVALID_METER_VALUE = "invalid_meter_value"
     INVALID_UNITS_CONSUMED = "invalid_units_consumed"
+    INVALID_BACKGROUND_USAGE = "invalid_background_usage"
     # A client option that cannot be honoured. Never an HTTP answer.
     INVALID_CONFIGURATION = "invalid_configuration"
 
@@ -109,6 +110,7 @@ _STATUS: Final[Mapping[ErrorCode, int | None]] = MappingProxyType(
         ErrorCode.INVALID_METER_KEY: None,
         ErrorCode.INVALID_METER_VALUE: None,
         ErrorCode.INVALID_UNITS_CONSUMED: None,
+        ErrorCode.INVALID_BACKGROUND_USAGE: None,
         ErrorCode.INVALID_CONFIGURATION: None,
     }
 )
@@ -130,6 +132,17 @@ class Transport(Value):
     """It rode the response as signed headers, with no extra network call."""
     POST_STREAM = "post_stream"
     """It was delivered with a separate call after the response had started."""
+
+
+class BackgroundUsageStopReason(Value):
+    """Why a customer's background work should stop."""
+
+    BALANCE_EXHAUSTED = "balance_exhausted"
+    """Their balance is used up."""
+    LIMIT_REACHED = "limit_reached"
+    """They reached a limit."""
+    CUSTOMER_INACTIVE = "customer_inactive"
+    """Their subscription no longer serves them."""
 
 
 class SubjectKind(Value):

@@ -71,6 +71,7 @@ CORE = {
         "_vocabulary",
     },
     "_delivery": {"_names", "_wire", "_errors", "_http", "_platform", "_usage", "_context"},
+    "_background_usage": {"_delivery", "_errors", "_http", "_usage", "_vocabulary"},
     "_webhooks": {
         "_names",
         "_wire",
@@ -91,6 +92,7 @@ CORE = {
     },
     "_handlers": {"_vocabulary", "_webhook_events", "_webhooks", "webhooks"},
     "_client": {
+        "_background_usage",
         "_stream_meter",
         "_names",
         "_verify",

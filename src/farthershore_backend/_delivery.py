@@ -1,4 +1,4 @@
-"""Delivering usage that was reported after a response had started."""
+"""Delivering usage that cannot ride a response: it has started, or there is none."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import email.utils
 import uuid
 from collections.abc import Callable
 from datetime import timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from . import _names, _wire
 from ._errors import FartherShoreError, ReportError
@@ -21,9 +21,11 @@ _TIMEOUT = 10.0
 _MAX_RETRY_AFTER = 10.0
 _RETRY_DELAYS = (0.1, 0.25, 0.5)
 
+_Answer = TypeVar("_Answer")
+
 
 class PostStreamDelivery:
-    """Sends one request's usage to the platform, retrying what can be retried."""
+    """Sends usage to the platform, retrying what can be retried."""
 
     def __init__(
         self,
@@ -79,21 +81,34 @@ class PostStreamDelivery:
         endpoint = metering.endpoint
         if not endpoint.startswith(("http://", "https://")):
             endpoint = self._api_url + endpoint
-        self._send(
+        self.send(endpoint, metering.credential, body, lambda _: None)
+
+    def send(
+        self, endpoint: str, credential: str, body: bytes, read: Callable[[HTTPResponse], _Answer]
+    ) -> _Answer:
+        """Sign one report and send it until the platform answers.
+
+        Returns what ``read`` takes from the accepting answer. An answer it
+        cannot read is sent again like a broken connection: every try sends the
+        same bytes, which never count twice.
+
+        Raises:
+            ReportError: The platform did not take it.
+        """
+        return self._send(
             HTTPRequest(
                 method=_names.METHOD_POST,
                 url=endpoint,
                 headers={
-                    _names.HEADER_AUTHORIZATION: _names.BEARER + metering.credential,
+                    _names.HEADER_AUTHORIZATION: _names.BEARER + credential,
                     _names.HEADER_CONTENT_TYPE: _names.JSON,
                     _names.HEADER_ACCEPT: _names.JSON,
-                    _names.HEADER_METERING_SIGNATURE: _wire.hmac_base64url(
-                        body, metering.credential
-                    ),
+                    _names.HEADER_METERING_SIGNATURE: _wire.hmac_base64url(body, credential),
                 },
                 body=body,
                 timeout=_TIMEOUT,
-            )
+            ),
+            read,
         )
 
     @staticmethod
@@ -106,7 +121,7 @@ class PostStreamDelivery:
                     f"meter {meter!r} quantity {quantity} exceeds the per-report maximum"
                 )
 
-    def _send(self, request: HTTPRequest) -> None:
+    def _send(self, request: HTTPRequest, read: Callable[[HTTPResponse], _Answer]) -> _Answer:
         attempt = 0
         while True:
             response: HTTPResponse | None = None
@@ -114,8 +129,9 @@ class PostStreamDelivery:
             try:
                 response = self._transport(request)
                 if 200 <= response.status <= 299:
-                    return
+                    return read(response)
             except Exception as error:
+                response = None
                 failure = error
             retryable = response is None or response.status == 429 or response.status >= 500
             if not retryable or attempt >= len(_RETRY_DELAYS):
