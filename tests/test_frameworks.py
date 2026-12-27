@@ -2,6 +2,7 @@
 
 import asyncio
 import http.client
+import io
 import json
 import subprocess
 import sys
@@ -240,6 +241,87 @@ def test_django_test_client(django_platform: FakePlatform) -> None:
     )
     assert (denied.status_code, denied.json()) == (403, {"error": ErrorCode.PERMISSION_DENIED})
     assert denied["Content-Type"] == "application/json; charset=utf-8"
+
+
+def test_django_reads_a_chunked_body_under_wsgi(django_platform: FakePlatform) -> None:
+    from django.core.handlers.wsgi import WSGIRequest
+    from django.test import RequestFactory
+
+    from farthershore_backend import MAX_BODY_BYTES
+    from farthershore_backend.django import FartherShoreMiddleware
+
+    platform = django_platform
+    seen: list[bytes] = []
+
+    def view(request: Any) -> Any:
+        from django.http import HttpResponse
+
+        seen.append(request.body)
+        return HttpResponse(b"ok")
+
+    def send(sent: bytes, signed_body: bytes) -> int:
+        environ = (
+            RequestFactory()
+            .post(
+                "/v1/echo",
+                content_type="application/json",
+                headers=django_headers(signed(platform, "POST", "/v1/echo", signed_body)),
+            )
+            .environ
+        )
+        # What a WSGI server passes on for "Transfer-Encoding: chunked".
+        environ.pop("CONTENT_LENGTH", None)
+        environ["wsgi.input"] = io.BytesIO(sent)
+        environ["wsgi.input_terminated"] = True
+        return FartherShoreMiddleware(view)(WSGIRequest(environ)).status_code
+
+    assert send(BODY, BODY) == 200
+    assert seen == [BODY]
+    assert send(BODY + b" ", BODY) == 401
+    assert send(b"x" * (MAX_BODY_BYTES + 1), BODY) == 413
+    assert seen == [BODY]
+
+
+def test_django_reads_a_chunked_webhook_under_wsgi(django_platform: FakePlatform) -> None:
+    from django.conf import settings
+    from django.core.handlers.wsgi import WSGIRequest
+    from django.test import RequestFactory
+
+    from farthershore_backend.adapter import WEBHOOK_MAX_BODY_BYTES
+    from farthershore_backend.django import FartherShoreMiddleware
+
+    handled: list[str] = []
+    settings.FARTHERSHORE_CLIENT.on(WebhookEventType.PAYMENT_FAILED)(
+        lambda event: handled.append(event.id)
+    )
+    delivery = django_platform.sign_webhook(WebhookEventType.PAYMENT_FAILED, {})
+
+    def send(body: bytes) -> int:
+        environ = (
+            RequestFactory()
+            .post("/_fs/webhooks", content_type="application/json", headers=dict(delivery.headers))
+            .environ
+        )
+        environ.pop("CONTENT_LENGTH", None)
+        environ["wsgi.input"] = io.BytesIO(body)
+        environ["wsgi.input_terminated"] = True
+        return FartherShoreMiddleware(lambda request: None)(WSGIRequest(environ)).status_code
+
+    assert send(delivery.body) == 200
+    assert handled == [delivery.id]
+    assert send(b"x" * (WEBHOOK_MAX_BODY_BYTES + 1)) == 413
+
+
+@pytest.mark.parametrize("path", ["/caf\u00e9/a b", "/\u65e5\u672c/%"])
+def test_django_encodes_a_path_the_server_only_gave_decoded(path: str) -> None:
+    from django.core.handlers.asgi import ASGIRequest
+
+    from farthershore_backend import asgi
+    from farthershore_backend.django import _describe
+
+    scope: dict[str, Any] = {"type": "http", "method": "GET", "path": path, "headers": []}
+    request = ASGIRequest(scope, io.BytesIO())
+    assert _describe(request)[0] == asgi._target(scope)[0]
 
 
 def test_django_async_client(django_platform: FakePlatform) -> None:

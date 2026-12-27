@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import threading
 from typing import Any
 
@@ -233,6 +232,53 @@ def test_route_helpers_list_what_each_framework_serves() -> None:
     ]
 
 
+def test_the_routes_of_an_included_router_are_listed() -> None:
+    """FastAPI 0.137 and newer keep an included router as one entry, without a path."""
+    from fastapi import APIRouter, FastAPI, WebSocket
+
+    from farthershore_backend.asgi import routes
+
+    widgets = APIRouter(prefix="/widgets")
+
+    @widgets.get("/{widget_id:int}")
+    def read(widget_id: int) -> None: ...
+
+    @widgets.websocket("/live")
+    async def live(socket: WebSocket) -> None: ...
+
+    parts = APIRouter()
+
+    @parts.api_route("/parts/{rest:path}", methods=["PUT", "DELETE"])
+    def part(rest: str) -> None: ...
+
+    widgets.include_router(parts, prefix="/{widget_id}")
+    hidden = APIRouter(include_in_schema=False)
+
+    @hidden.get("/healthz")
+    def healthz() -> None: ...
+
+    async def endpoint(request: Any) -> None: ...
+
+    widgets.add_route("/plain", endpoint, methods=["GET"])
+    api = FastAPI()
+    api.include_router(widgets, prefix="/v1")
+    api.include_router(hidden)
+    api.include_router(parts, include_in_schema=False)
+    expected = [
+        ("GET", "/v1/widgets/{widget_id}"),
+        ("DELETE", "/v1/widgets/{widget_id}/parts/{__fs_rest}"),
+        ("PUT", "/v1/widgets/{widget_id}/parts/{__fs_rest}"),
+        # Starlette does not apply the router's own prefix to such a route.
+        ("GET", "/v1/plain"),
+    ]
+    assert sorted(routes(api)) == sorted(expected)
+
+    root = FastAPI()
+    root.include_router(hidden)
+    root.mount("/api", api)
+    assert sorted(routes(root)) == sorted((method, "/api" + path) for method, path in expected)
+
+
 def test_replay_protection_says_how_far_it_reaches(platform: Platform) -> None:
     default = platform.client().replay_protection
     assert (default.mode, default.cross_replica) == ("single-instance", False)
@@ -394,8 +440,7 @@ def test_ignored_and_unknown_events_are_remembered_too(platform: Platform) -> No
 def test_an_unauthentic_delivery_never_reaches_the_store(platform: Platform) -> None:
     store = Store()
     client = platform.client(webhook_store=store)
-    other = "fswh_" + base64.b64encode(b"o" * 32).decode()
-    forged = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, secret=other)
+    forged = Platform().sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
     assert deliver(client, forged)[0] == 401
     assert store.leases == {} and store.settled == []
 
@@ -482,4 +527,4 @@ def test_sync_verification_is_safe_under_threads(platform: Platform) -> None:
     assert outcomes.count("ok") == 1
     assert outcomes.count(ErrorCode.REPLAYED_NONCE) == 12 * 25 - 1
     assert outcomes.count("fresh:ok") == 12 * 25
-    assert platform.count("/.well-known/jwks.json") == 1
+    assert platform.count("/v1/runtime/bootstrap") >= 2

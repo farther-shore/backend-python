@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import NoneType
 from typing import Any
 from urllib.parse import urlsplit
@@ -103,8 +103,8 @@ class BackgroundUsageReports:
             source: The key declared with ``fs.backgroundUsage`` in the business.
             subscriber_id: The customer: ``signed_context.subscriber_id`` of
                 one of their requests.
-            report_url: The address your customers call, with the path
-                ``/_fs/usage/reports``.
+            report_url: The customer's :attr:`Context.report_url`, from one of
+                their requests.
             event_id: Your id for this usage, the same on every retry. A
                 repeated id is counted once.
             occurred_at: When the usage happened, with a time zone, at most 7
@@ -173,7 +173,7 @@ def _event_body(
             raise _invalid(f"background usage needs {name}")
     if not isinstance(occurred_at, datetime) or occurred_at.tzinfo is None:
         raise _invalid("occurred_at must be a datetime with a time zone")
-    instant = occurred_at.astimezone(timezone.utc).replace(tzinfo=None)
+    instant = occurred_at.astimezone(UTC).replace(tzinfo=None)
     event: dict[str, Any] = {
         "source": source,
         "subscriberId": subscriber_id,

@@ -246,6 +246,161 @@ def fastapi_app(fs: Client, ran: Ran) -> Any:
     return app
 
 
+# --- Litestar --------------------------------------------------------------
+
+
+def litestar_app(fs: Client, ran: Ran) -> Any:
+    from litestar import Litestar, Request, Response, get, post
+    from litestar.response import Stream
+
+    from farthershore_backend.litestar import (
+        FartherShore,
+        FartherShoreMiddleware,
+        get_context,
+        requires,
+    )
+
+    @post("/v1/echo", status_code=200)
+    async def echo(request: Request[Any, Any, Any]) -> Response[Any]:
+        verified = require_principal(get_context(request))
+        ran()
+        try:
+            body = json.loads(await request.body())
+        except ValueError:
+            return Response({"error": ErrorCode.INVALID_JSON}, status_code=400)
+        verified.report(CALL)
+        return Response(
+            {
+                "body": body,
+                "org": verified.principal.org_id,
+                "platformHeaders": platform_headers(request.headers.keys()),
+                "query": request.scope["query_string"].decode(),
+            }
+        )
+
+    @post("/v1/admin", status_code=200, guards=[requires("admin:write")])
+    async def admin() -> dict[str, bool]:
+        ran()
+        return {"ok": True}
+
+    @post("/v1/upload", status_code=200)
+    async def upload(request: Request[Any, Any, Any]) -> dict[str, int]:
+        require_principal(get_context(request))
+        ran()
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+        return {"bytes": total}
+
+    @get("/v1/stream")
+    async def stream(request: Request[Any, Any, Any]) -> Stream:
+        verified = require_principal(get_context(request))
+        ran()
+        meter = verified.meter_stream()
+
+        async def body() -> Any:
+            for chunk in (b"a", b"b", b"c"):
+                meter.add(tokens(2))
+                yield chunk
+            await meter.end_async()
+
+        return Stream(body(), media_type="text/plain")
+
+    @get("/v1/stream-forever")
+    async def stream_forever(request: Request[Any, Any, Any]) -> Stream:
+        verified = require_principal(get_context(request))
+        ran()
+        verified.meter_stream().add(tokens(5))
+
+        async def body() -> Any:
+            yield b"x"
+            await asyncio.Event().wait()
+
+        return Stream(body(), media_type="text/plain")
+
+    app = Litestar(
+        [echo, admin, upload, stream, stream_forever],
+        plugins=[FartherShore()],
+        openapi_config=None,
+        request_max_body_size=None,
+    )
+    return FartherShoreMiddleware(app, client=fs)
+
+
+# --- Quart -----------------------------------------------------------------
+
+
+def quart_app(fs: Client, ran: Ran) -> Any:
+    from quart import Quart, Response, jsonify, request
+
+    from farthershore_backend.quart import FartherShore, get_context, requires
+
+    app = Quart(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = None
+    FartherShore(app, client=fs)
+
+    @app.post("/v1/echo")
+    async def echo() -> Any:
+        verified = require_principal(get_context())
+        ran()
+        try:
+            body = json.loads(await request.get_data())
+        except ValueError:
+            return jsonify(error=ErrorCode.INVALID_JSON), 400
+        verified.report(CALL)
+        return jsonify(
+            body=body,
+            org=verified.principal.org_id,
+            platformHeaders=platform_headers(request.headers.keys()),
+            query=request.query_string.decode(),
+        )
+
+    @app.post("/v1/admin")
+    @requires("admin:write")
+    async def admin() -> Any:
+        ran()
+        return jsonify(ok=True)
+
+    @app.post("/v1/upload")
+    async def upload() -> Any:
+        require_principal(get_context())
+        ran()
+        total = 0
+        async for chunk in request.body:
+            total += len(chunk)
+        return jsonify(bytes=total)
+
+    @app.get("/v1/stream")
+    async def stream() -> Any:
+        verified = require_principal(get_context())
+        ran()
+        meter = verified.meter_stream()
+
+        async def body() -> Any:
+            for chunk in (b"a", b"b", b"c"):
+                meter.add(tokens(2))
+                yield chunk
+            await meter.end_async()
+
+        return Response(body(), mimetype="text/plain")
+
+    @app.get("/v1/stream-forever")
+    async def stream_forever() -> Any:
+        verified = require_principal(get_context())
+        ran()
+        verified.meter_stream().add(tokens(5))
+
+        async def body() -> Any:
+            yield b"x"
+            await asyncio.Event().wait()
+
+        response = Response(body(), mimetype="text/plain")
+        response.timeout = None
+        return response
+
+    return app
+
+
 # --- WSGI, no framework ----------------------------------------------------
 
 

@@ -11,10 +11,14 @@ import json
 import threading
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import quote
 
 from . import _names, _routes, _wire
+from ._client import Client
+from ._context import Context
 from ._errors import FartherShoreError
 from ._vocabulary import WEBHOOK_PATH, ErrorCode
+from ._warnings import _safe_warn
 from ._webhooks import MAX_BODY_BYTES as WEBHOOK_MAX_BODY_BYTES
 
 __all__ = [
@@ -27,11 +31,15 @@ __all__ = [
     "WEBHOOK_MAX_BODY_BYTES",
     "WEBHOOK_PATH",
     "ResponseState",
+    "abandon",
+    "already_read",
     "answers",
     "declared_length",
     "is_platform_header",
     "json_body",
-    "payload_too_large",
+    "log_refused",
+    "quote_path",
+    "read_first",
     "refusal",
     "route_path",
     "too_large",
@@ -54,6 +62,10 @@ CONTENT_TYPE_HEADER = _names.LOWER_CONTENT_TYPE
 
 CONTENT_LENGTH_HEADER = _names.LOWER_CONTENT_LENGTH
 """The content length header, as read from lower-cased request headers."""
+
+
+# What stays as it is when a path is percent-encoded.
+_PATH_SAFE = "/!$&'()*+,;=:@"
 
 
 class ResponseState:
@@ -82,6 +94,29 @@ class ResponseState:
         with self._lock:
             self._started = True
             return dict(self._pending)
+
+    def discard(self) -> bool:
+        """Forget the headers of a response that will not be sent.
+
+        Returns ``False``, and changes nothing, once the response has started.
+        """
+        with self._lock:
+            if self._started:
+                return False
+            self._started = True
+            self._pending.clear()
+            return True
+
+
+def abandon(state: ResponseState, context: Context) -> None:
+    """Drop the usage reported for a response that was never sent.
+
+    Call it when the handler failed before its response started, including
+    when the framework answers that failure itself with a 500: the caller got
+    no result, so nothing the request reported is recorded.
+    """
+    if state.discard():
+        context.discard()
 
 
 def json_body(body: Mapping[str, Any]) -> bytes:
@@ -112,9 +147,35 @@ def too_large() -> FartherShoreError:
     )
 
 
-def payload_too_large() -> tuple[int, bytes]:
-    """Return the status and encoded body that answer an oversized webhook delivery."""
-    return refusal(FartherShoreError(ErrorCode.PAYLOAD_TOO_LARGE, "webhook body is too large"))
+def already_read(missing: int) -> FartherShoreError:
+    """Return the error for a body that was read before the SDK could verify it."""
+    return FartherShoreError(
+        ErrorCode.RAW_BODY_UNAVAILABLE,
+        f"request body is {missing} bytes short of its declared length; "
+        "read it only after the SDK has verified it",
+    )
+
+
+def read_first() -> FartherShoreError:
+    """Return the error for a body that something read, whole, before the SDK ran."""
+    return FartherShoreError(
+        ErrorCode.RAW_BODY_UNAVAILABLE,
+        "request body was read before the SDK could verify it; "
+        "read it only after the SDK has verified it",
+    )
+
+
+def log_refused(client: Client, error: FartherShoreError) -> None:
+    """Write one warning about a request that failed verification.
+
+    It names the error code, its precise reason and the SDK's own
+    explanation, never a header, a key or a body.
+    """
+    code = str(error.code)
+    reason = error.details.get(_names.FIELD_REASON)
+    if reason is not None:
+        code = f"{code}, {reason}"
+    _safe_warn(client._logger.warning, "request rejected (%s): %s", code, error.message)
 
 
 def declared_length(value: str | None) -> int | None:
@@ -122,6 +183,15 @@ def declared_length(value: str | None) -> int | None:
     if value is None or not value.isascii() or not value.isdigit():
         return None
     return int(value)
+
+
+def quote_path(path: str | bytes) -> str:
+    """Percent-encode a path that the server only provides decoded.
+
+    It cannot tell an encoded ``/`` from a literal one, so use the raw path
+    where the server provides it.
+    """
+    return quote(path, safe=_PATH_SAFE)
 
 
 def route_path(template: str, *, angle_brackets: bool = False) -> str:

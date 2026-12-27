@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from conftest import load
+from conftest import load, public_key
 from farthershore_backend import HTTPResponse, _wire
 from farthershore_backend import _product_events as events
 from farthershore_backend import _product_events as pe
@@ -22,9 +22,7 @@ def test_product_cost_signed_batch_vectors(case: Any) -> None:
     signature = batch.headers["x-fs-events-signature"]
     assert signature == case["expectedSignatureB64Url"]
     assert _wire.decode_base64url(signature).hex() == case["expectedSignatureHex"]
-    key = _wire.public_key_from_jwk(
-        {"kty": "OKP", "crv": "Ed25519", "x": case["usageSigningPublicKey"]}
-    )
+    key = public_key(case["usageSigningPublicKey"])
     assert _wire.verify(case["signingInput"], signature, key)
 
 

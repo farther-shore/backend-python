@@ -22,7 +22,7 @@ class ReadsHeadersFirst:
         self.get_response = get_response
 
     def __call__(self, request: HttpRequest) -> Any:
-        request.headers.get("x-fs-signature")
+        request.headers.get("x-fs-signature-v2")
         return self.get_response(request)
 
 

@@ -29,7 +29,7 @@ from ._background_usage import BackgroundUsageResult, Balance
 from ._claims import Principal, SignedContext, Subject, decode_context
 from ._client import DEFAULT_API_URL, Client
 from ._context import CallerContext, Context
-from ._environments import EnvironmentSelector
+from ._environments import EnvironmentSelector, preview, production
 from ._errors import (
     ConfigurationError,
     FartherShoreError,
@@ -53,10 +53,11 @@ from ._permissions import (
 )
 from ._platform import Environment
 from ._routes import ReconcileResult
+from ._signing import PINNED_PLATFORM_ROOTS, PlatformRoot
 from ._status import HealthReport, ReplayProtection
 from ._stream_meter import StreamMeter
 from ._usage import ReportResult, ResponseHeaders, Usage
-from ._verify import IncomingRequest
+from ._verify import IncomingRequest, SignatureProof
 from ._version import __version__
 from ._vocabulary import (
     SECRET_KEY_ENV,
@@ -67,6 +68,7 @@ from ._vocabulary import (
     ErrorCode,
     MemberVia,
     ReplayMode,
+    SignatureRefusalReason,
     SubjectKind,
     Transport,
     WebhookClaimState,
@@ -77,12 +79,13 @@ from ._vocabulary import (
 )
 from ._webhook_events import WebhookEvent
 from ._webhook_signing import WebhookDelivery, verify_webhook
-from ._webhook_store import WebhookClaim, WebhookResponse, WebhookStore
+from ._webhook_store import WebhookClaim, WebhookRejection, WebhookResponse, WebhookStore
 from ._wire import MAX_BODY_BYTES, body_hash_exempt
 
 __all__ = [
     "DEFAULT_API_URL",
     "MAX_BODY_BYTES",
+    "PINNED_PLATFORM_ROOTS",
     "READ_METHODS",
     "SECRET_KEY_ENV",
     "WEBHOOK_PATH",
@@ -108,6 +111,7 @@ __all__ = [
     "MemberVia",
     "MemoryNonceStore",
     "NonceStore",
+    "PlatformRoot",
     "Principal",
     "ReconcileResult",
     "ReplayMode",
@@ -115,6 +119,8 @@ __all__ = [
     "ReportError",
     "ReportResult",
     "ResponseHeaders",
+    "SignatureProof",
+    "SignatureRefusalReason",
     "SignedContext",
     "StreamMeter",
     "Subject",
@@ -128,6 +134,7 @@ __all__ = [
     "WebhookEvent",
     "WebhookEventType",
     "WebhookOutcome",
+    "WebhookRejection",
     "WebhookResponse",
     "WebhookStore",
     "WebhookVerificationError",
@@ -139,6 +146,8 @@ __all__ = [
     "has_permission",
     "is_portal_session",
     "permission_satisfies",
+    "preview",
+    "production",
     "require_member",
     "require_permission",
     "require_principal",

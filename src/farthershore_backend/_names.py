@@ -10,27 +10,31 @@ from typing import Final
 
 # The headers the gateway signs a request with.
 HEADER_PREFIX: Final = "x-fs-"
-HEADER_SIGNATURE: Final = "x-fs-signature"
-HEADER_KEY_ID: Final = "x-fs-key-id"
+HEADER_SIGNATURE: Final = "x-fs-signature-v2"
+HEADER_CERTIFICATE: Final = "x-fs-certificate"
+HEADER_KEY_IDS: Final = "x-fs-key-ids"
 HEADER_REQUEST_ID: Final = "x-fs-request-id"
 HEADER_TIMESTAMP: Final = "x-fs-timestamp"
 HEADER_BUSINESS_ID: Final = "x-fs-business-id"
 HEADER_ENVIRONMENT_ID: Final = "x-fs-environment-id"
+HEADER_ENVIRONMENT_EPOCH: Final = "x-fs-environment-epoch"
 HEADER_BACKEND_ID: Final = "x-fs-backend-id"
 HEADER_ROUTE_ID: Final = "x-fs-route-id"
 HEADER_POLICY_VERSION: Final = "x-fs-policy-version"
 HEADER_BODY_HASH: Final = "x-fs-body-hash"
 HEADER_CONTEXT: Final = "x-fs-context"
+HEADER_REPORT_URL: Final = "x-fs-report-url"
 
 # The headers usage rides a response on.
 HEADER_METERING: Final = "x-fs-metering"
 HEADER_METERING_SIGNATURE: Final = "x-fs-metering-sig"
 HEADER_METERING_TOKEN: Final = "x-fs-metering-token"
 
-# The headers of a platform webhook delivery (Standard Webhooks).
-HEADER_WEBHOOK_ID: Final = "webhook-id"
-HEADER_WEBHOOK_TIMESTAMP: Final = "webhook-timestamp"
-HEADER_WEBHOOK_SIGNATURE: Final = "webhook-signature"
+# The headers of a platform webhook delivery. It carries a certificate and key
+# ids under the same names as a request.
+HEADER_WEBHOOK_ID: Final = "x-fs-webhook-id"
+HEADER_WEBHOOK_TIMESTAMP: Final = "x-fs-webhook-timestamp"
+HEADER_WEBHOOK_SIGNATURE: Final = "x-fs-webhook-signature"
 HEADER_WEBHOOK_EVENT: Final = "x-fs-webhook-event"
 
 # Standard headers, spelled as the SDK sends them.
@@ -58,7 +62,7 @@ FIELD_ERROR: Final = "error"
 FIELD_OK: Final = "ok"
 FIELD_KIND: Final = "kind"
 FIELD_ID: Final = "id"
-FIELD_MESSAGE: Final = "message"
+FIELD_REASON: Final = "reason"
 
 LOGGER: Final = "farthershore_backend"
 """The name of the logger the SDK writes to."""

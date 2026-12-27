@@ -97,5 +97,5 @@ def test_what_the_sdk_reports_is_typed(platform: Platform, client: Any, clock: A
 
 def test_webhook_rejections_are_typed() -> None:
     with pytest.raises(WebhookVerificationError) as caught:
-        verify_webhook(b"{}", {}, ["whsec_a2V5"], now=time.time())
+        verify_webhook(b"{}", {}, "fsrt_test_key", now=time.time())
     assert caught.value.reason is WebhookVerificationReason.MISSING_HEADERS

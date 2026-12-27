@@ -1,0 +1,15 @@
+# The oldest release of each framework the package declares support for.
+# CI installs the development dependencies under these constraints and runs
+# the suite, so that a declared floor is a tested one.
+cryptography==42.0.0
+# The newest patch of the oldest supported series: the test client of 5.2.0
+# drops the headers of an async request, which the suite relies on.
+django>=5.2,<5.3
+djangorestframework==3.16.0
+fastapi==0.115.0
+flask==3.0.0
+litestar==2.13.0
+quart==0.20.0
+# Not a floor of this package: the test clients of these old Starlette and
+# Litestar releases use names that later anyio releases removed.
+anyio==4.10.0

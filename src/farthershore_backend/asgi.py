@@ -1,19 +1,31 @@
-"""ASGI middleware: Starlette, FastAPI, Litestar, Quart and any other ASGI app.
+"""ASGI middleware: Starlette, FastAPI and any other ASGI app.
 
-Wrap the app once, around every route the gateway calls::
+Add it once, around every route the gateway calls. In Starlette and FastAPI,
+add it last so that it is outermost::
 
     from farthershore_backend import Client
     from farthershore_backend.asgi import FartherShoreMiddleware, get_context
 
     fs = Client()
+    app.add_middleware(FartherShoreMiddleware, client=fs)
+
+An app without a middleware list of its own is wrapped instead::
+
     app = FartherShoreMiddleware(app, client=fs)
+
+A framework that answers exceptions itself, inside the app, never lets a
+wrapper see them. Wrapped that way it needs two hooks: :func:`refuse` as its
+handler for :class:`~farthershore_backend.FartherShoreError`, and
+:func:`abandon` where it reports an unhandled exception. The Litestar and
+Quart integrations do both.
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, MutableMapping
+import sys
+from collections.abc import Awaitable, Callable, Iterable, MutableMapping
+from dataclasses import replace
 from typing import Any
-from urllib.parse import quote
 
 from . import (
     MAX_BODY_BYTES,
@@ -25,7 +37,7 @@ from . import (
     body_hash_exempt,
 )
 
-__all__ = ["FartherShoreMiddleware", "get_context", "routes"]
+__all__ = ["FartherShoreMiddleware", "abandon", "get_context", "refuse", "routes"]
 
 Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]
@@ -43,17 +55,31 @@ _HTTP = "http"
 _WEBSOCKET = "websocket"
 _TYPE = "type"
 _STATE = "state"
+_RESPONSE_KEY = adapter.CONTEXT_KEY + ".response"
 _REQUEST = "http.request"
 _DISCONNECT = "http.disconnect"
 _RESPONSE_START = "http.response.start"
 _RESPONSE_BODY = "http.response.body"
 _WEBSOCKET_CLOSE = "websocket.close"
+# The ASGI extension that lets a handshake be refused with an HTTP response.
+_EXTENSIONS = "extensions"
+_WEBSOCKET_DENIAL = "websocket.http.response"
+_DENIAL_START = "websocket.http.response.start"
+_DENIAL_BODY = "websocket.http.response.body"
 # The close code for a refused WebSocket handshake: policy violation.
 _POLICY_VIOLATION = 1008
+# FastAPI's public function that lists the routes of included routers.
+_FASTAPI_ROUTING = "fastapi.routing"
+_ITER_ROUTE_CONTEXTS = "iter_route_contexts"
+_STARLETTE_ROUTE = "starlette_route"
 
 
 class _ClientGone(Exception):
     pass
+
+
+class _NothingLeft(_ClientGone):
+    """The connection ended before any of the body arrived."""
 
 
 def get_context(scope: Any) -> Context | None:
@@ -76,16 +102,71 @@ def get_context(scope: Any) -> Context | None:
     return None
 
 
+def abandon(scope: Any) -> None:
+    """Drop the usage a request reported, when its handler failed unanswered.
+
+    A framework that turns an unhandled exception into a 500 inside the app
+    never lets the middleware see it. Call this from the framework's hook for
+    such an exception, so that the caller is not billed for a response the
+    handler never produced. Takes what :func:`get_context` takes.
+    """
+    context = get_context(scope)
+    if context is None:
+        return
+    state = getattr(scope, "scope", scope).get(_RESPONSE_KEY)
+    if isinstance(state, adapter.ResponseState):
+        adapter.abandon(state, context)
+
+
+async def refuse(request: Any, error: Exception) -> ASGIApp:  # noqa: ARG001
+    """Answer a :class:`~farthershore_backend.FartherShoreError` raised in a handler.
+
+    Register it as the exception handler for that error in a Starlette or
+    FastAPI app that is wrapped from outside rather than given the middleware
+    with ``add_middleware``::
+
+        app.add_exception_handler(FartherShoreError, refuse)
+
+    The answer is the error's status and ``{"error": "<code>"}``. An error
+    that is not an answer to the request is raised again.
+    """
+    if not isinstance(error, FartherShoreError) or not adapter.answers(error):
+        raise error
+    status, body = adapter.refusal(error)
+
+    async def respond(scope: Scope, receive: Receive, send: Send) -> None:  # noqa: ARG001
+        await _respond(send, status, body, {})
+
+    return respond
+
+
+def _flattened(items: Iterable[Any]) -> Iterable[Any]:
+    """Replace each included router by its routes.
+
+    FastAPI keeps an included router as one entry, without a path. An app that
+    uses FastAPI has loaded it, so it is looked up rather than imported: this
+    module also serves apps without it. Older versions, which lack the
+    function, copy the routes into the app.
+    """
+    expand = getattr(sys.modules.get(_FASTAPI_ROUTING), _ITER_ROUTE_CONTEXTS, None)
+    if expand is None:
+        return items
+    expanded: Iterable[Any] = expand(items)
+    return expanded
+
+
 def routes(app: Any) -> list[tuple[str, str]]:
     """List the routes a Starlette or FastAPI app serves, for :meth:`Client.ready`.
 
-    Routes of mounted apps are included. Routes left out of the API schema,
-    such as FastAPI's documentation pages, are not.
+    Routes of included routers and mounted apps are listed too. Routes left out
+    of the API schema, such as FastAPI's documentation pages, are not.
     """
     found: list[tuple[str, str]] = []
 
     def walk(items: Any, prefix: str) -> None:
-        for route in items or ():
+        for entry in _flattened(items or ()):
+            # Some FastAPI versions wrap a plain route or mount of an included router.
+            route = getattr(entry, _STARLETTE_ROUTE, None) or entry
             path = getattr(route, "path", None)
             if not isinstance(path, str):
                 continue
@@ -113,7 +194,7 @@ def _target(scope: Scope) -> tuple[str, str]:
     if raw_path:
         path = _text(raw_path)
     else:
-        path = quote(scope.get("path", "/"), safe="/!$&'()*+,;=:@")
+        path = adapter.quote_path(scope.get("path", "/"))
     # Some servers leave the query on raw_path.
     return path.split("?", 1)[0], _text(scope.get("query_string") or b"")
 
@@ -131,10 +212,14 @@ async def _read_body(receive: Receive, limit: int) -> bytes | None:
     """Read the whole request body, or return ``None`` once it passes ``limit``."""
     chunks: list[bytes] = []
     total = 0
+    started = False
     while True:
         message = await receive()
         if message[_TYPE] == _DISCONNECT:
+            if not started:
+                raise _NothingLeft
             raise _ClientGone
+        started = True
         chunk = message.get("body") or b""
         total += len(chunk)
         if total > limit:
@@ -145,25 +230,40 @@ async def _read_body(receive: Receive, limit: int) -> bytes | None:
 
 
 async def _signed_body(headers: dict[str, str], receive: Receive) -> tuple[bytes | None, bool]:
-    """Read the body the signature covers. Returns the body, and whether it is exempt."""
-    # An unsigned request is refused before any of its body is read.
-    if not headers.get(adapter.SIGNATURE_HEADER):
-        return None, False
+    """Read the body the signature covers. Returns the body, and whether it is exempt.
+
+    Call it only for a request whose signature is proven: any other request
+    is refused before any of its body is read.
+    """
     if body_hash_exempt(headers.get(adapter.CONTENT_TYPE_HEADER)):
         return None, True
     declared = adapter.declared_length(headers.get(adapter.CONTENT_LENGTH_HEADER))
     if declared is not None and declared > MAX_BODY_BYTES:
         raise adapter.too_large()
-    body = await _read_body(receive, MAX_BODY_BYTES)
+    try:
+        body = await _read_body(receive, MAX_BODY_BYTES)
+    except _NothingLeft:
+        # Either the caller has gone, or something wrapped around the SDK
+        # read the body. The refusal reaches the caller only in the second
+        # case.
+        raise adapter.read_first() from None
     if body is None:
         raise adapter.too_large()
     return body, False
 
 
-async def _respond(send: Send, status: int, body: bytes, headers: dict[str, str]) -> None:
+async def _respond(
+    send: Send,
+    status: int,
+    body: bytes,
+    headers: dict[str, str],
+    *,
+    start: str = _RESPONSE_START,
+    content: str = _RESPONSE_BODY,
+) -> None:
     await send(
         {
-            _TYPE: _RESPONSE_START,
+            _TYPE: start,
             "status": status,
             "headers": [
                 (adapter.CONTENT_TYPE_HEADER.encode(), adapter.JSON_CONTENT_TYPE.encode()),
@@ -172,7 +272,7 @@ async def _respond(send: Send, status: int, body: bytes, headers: dict[str, str]
             ],
         }
     )
-    await send({_TYPE: _RESPONSE_BODY, "body": body})
+    await send({_TYPE: content, "body": body})
 
 
 class FartherShoreMiddleware:
@@ -221,25 +321,23 @@ class FartherShoreMiddleware:
     async def _http(self, scope: Scope, receive: Receive, send: Send) -> None:
         path, query = _target(scope)
         headers = _headers(scope)
-        if path == adapter.WEBHOOK_PATH:
+        if self.client.public_path(path) == adapter.WEBHOOK_PATH:
             await self._webhook(scope, receive, send, headers)
             return
 
         state = adapter.ResponseState()
+        unread = IncomingRequest(
+            method=scope["method"], path=path, raw_query=query, headers=headers, response=state
+        )
         try:
+            proof = await self.client.check_signature_async(unread)
             body, exempt = await _signed_body(headers, receive)
             context = await self.client.verify_request_async(
-                IncomingRequest(
-                    method=scope["method"],
-                    path=path,
-                    raw_query=query,
-                    headers=headers,
-                    body=body,
-                    body_exempt=exempt,
-                    response=state,
-                )
+                replace(unread, body=body, body_exempt=exempt, proof=proof)
             )
         except FartherShoreError as error:
+            # Logged first: sending fails when the caller has gone away.
+            adapter.log_refused(self.client, error)
             await _respond(send, *adapter.refusal(error), {})
             return
 
@@ -266,18 +364,18 @@ class FartherShoreMiddleware:
             await send(message)
 
         try:
-            await self.app(_verified_scope(scope, context), receive_again, send_with_usage)
+            await self.app(_verified_scope(scope, context, state), receive_again, send_with_usage)
         except FartherShoreError as error:
             if not state.is_open() or not adapter.answers(error):
-                _abandon(state, context)
+                adapter.abandon(state, context)
                 raise
             # Usage the handler reported before refusing rides the refusal.
             await _respond(send, *adapter.refusal(error), state.start())
         except BaseException:
-            _abandon(state, context)
+            adapter.abandon(state, context)
             raise
         else:
-            _abandon(state, context)
+            adapter.abandon(state, context)
         finally:
             context.finish()
 
@@ -287,7 +385,16 @@ class FartherShoreMiddleware:
             context = await self.client.verify_request_async(
                 IncomingRequest(method=_GET, path=path, raw_query=query, headers=_headers(scope))
             )
-        except FartherShoreError:
+        except FartherShoreError as error:
+            adapter.log_refused(self.client, error)
+            if _WEBSOCKET_DENIAL in (scope.get(_EXTENSIONS) or {}):
+                # The server can answer the handshake over HTTP, so the caller
+                # sees the same status and body as for any refused request.
+                await _respond(
+                    send, *adapter.refusal(error), {}, start=_DENIAL_START, content=_DENIAL_BODY
+                )
+                return
+            # Otherwise the server turns the close into a bare 403.
             await send({_TYPE: _WEBSOCKET_CLOSE, "code": _POLICY_VIOLATION})
             return
         try:
@@ -305,24 +412,17 @@ class FartherShoreMiddleware:
                 body = None
             else:
                 body = await _read_body(receive, adapter.WEBHOOK_MAX_BODY_BYTES)
-        if body is None:
-            await _respond(send, *adapter.payload_too_large(), {})
-            return
         response = await self.client.handle_webhook_async(scope["method"], headers, body)
         await _respond(
             send, response.status, adapter.json_body(response.body), dict(response.headers)
         )
 
 
-def _abandon(state: adapter.ResponseState, context: Context) -> None:
-    """Drop usage stamped for a response that was never sent."""
-    if state.is_open():
-        state.start()
-        context.discard()
-
-
-def _verified_scope(scope: Scope, context: Context) -> Scope:
+def _verified_scope(
+    scope: Scope, context: Context, state: adapter.ResponseState | None = None
+) -> Scope:
     verified = dict(scope)
+    verified[_RESPONSE_KEY] = state
     verified["headers"] = [
         header
         for header in scope.get("headers") or ()

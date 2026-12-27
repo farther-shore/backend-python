@@ -18,11 +18,18 @@ Register the extension, then ask for the caller in a view::
 
 from __future__ import annotations
 
-from flask import Flask, Response, request
+import functools
+import inspect
+from collections.abc import Callable
+from typing import Any, TypeVar
 
-from . import Client, Context, FartherShoreError, adapter, wsgi
+from flask import Flask, Response, got_request_exception, request
 
-__all__ = ["FartherShore", "get_context", "routes"]
+from . import Client, Context, FartherShoreError, adapter, require_principal, wsgi
+
+__all__ = ["FartherShore", "get_context", "requires", "routes"]
+
+_View = TypeVar("_View", bound=Callable[..., Any])
 
 _GET = "GET"
 _HEAD = "HEAD"
@@ -37,7 +44,9 @@ class FartherShore:
     :class:`farthershore_backend.wsgi.FartherShoreMiddleware`, so
     verification runs before Flask reads the request, and registers an error
     handler that answers a :class:`~farthershore_backend.FartherShoreError`
-    raised in a view with its status and ``{"error": "<code>"}``.
+    raised in a view with its status and ``{"error": "<code>"}``. Usage a view
+    reported before it failed with any other exception is dropped, as it is
+    in every adapter: the caller got a 500, not a result.
 
     Args:
         app: The app to protect. Omit it and call :meth:`init_app` later when
@@ -57,6 +66,12 @@ class FartherShore:
         )
         app.extensions[adapter.CONTEXT_KEY] = self
         app.register_error_handler(FartherShoreError, _refuse)
+        got_request_exception.connect(_abandon, app)
+
+
+def _abandon(sender: Any, **extra: Any) -> None:  # noqa: ARG001
+    # Flask is about to answer an unhandled exception with a 500 of its own.
+    wsgi.abandon(request.environ)
 
 
 def _refuse(error: FartherShoreError) -> Response:
@@ -74,6 +89,38 @@ def get_context() -> Context | None:
     caller.
     """
     return wsgi.get_context(request.environ)
+
+
+def requires(permission: str) -> Callable[[_View], _View]:
+    """Return a decorator for a view that requires a caller holding ``permission``.
+
+    A request with no caller is answered with 401 ``principal_required``; a
+    caller without the permission with 403 ``permission_denied``. Put it under
+    the route decorator::
+
+        @app.post("/v1/widgets")
+        @requires("widgets:write")
+        def create_widget(): ...
+    """
+
+    def decorate(view: _View) -> _View:
+        if inspect.iscoroutinefunction(view):
+
+            @functools.wraps(view)
+            async def guarded_async(*args: Any, **kwargs: Any) -> Any:
+                require_principal(get_context(), permission=permission)
+                return await view(*args, **kwargs)
+
+            return guarded_async  # type: ignore[return-value]
+
+        @functools.wraps(view)
+        def guarded(*args: Any, **kwargs: Any) -> Any:
+            require_principal(get_context(), permission=permission)
+            return view(*args, **kwargs)
+
+        return guarded  # type: ignore[return-value]
+
+    return decorate
 
 
 def routes(app: Flask) -> list[tuple[str, str]]:

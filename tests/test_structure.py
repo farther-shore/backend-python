@@ -27,12 +27,16 @@ CORE = {
     "_names": set(),
     "_errors": {"_names", "_vocabulary"},
     "_wire": set(),
-    "_http": set(),
+    "_fork": set(),
+    "_flight": {"_fork"},
+    "_http": {"_fork"},
     "_status": {"_vocabulary"},
     "_routes": set(),
-    "_environments": {"_errors"},
-    "_options": {"_wire", "_errors", "_vocabulary"},
-    "_webhook_signing": {"_names", "_errors", "_vocabulary"},
+    "_signing": {"_wire", "_vocabulary"},
+    "_environments": {"_errors", "_vocabulary"},
+    "_base_path": {"_errors"},
+    "_options": {"_signing", "_wire", "_errors", "_vocabulary"},
+    "_webhook_signing": {"_names", "_signing", "_wire", "_errors", "_vocabulary"},
     "_webhook_store": {"_vocabulary"},
     "_claims": {"_wire", "_vocabulary"},
     "_nonce": {"_wire"},
@@ -56,7 +60,16 @@ CORE = {
         "_product_events",
         "_request_analytics",
     },
-    "_platform": {"_names", "_wire", "_errors", "_http", "_environments", "_vocabulary"},
+    "_platform": {
+        "_names",
+        "_wire",
+        "_errors",
+        "_flight",
+        "_fork",
+        "_http",
+        "_environments",
+        "_vocabulary",
+    },
     "_webhook_events": {"_platform", "_vocabulary"},
     "_context": {"_claims", "_platform", "_usage", "_product_events", "_stream_meter"},
     "_permissions": {"_names", "_claims", "_errors", "_context", "_vocabulary"},
@@ -67,6 +80,7 @@ CORE = {
         "_errors",
         "_nonce",
         "_platform",
+        "_signing",
         "_usage",
         "_vocabulary",
     },
@@ -74,9 +88,8 @@ CORE = {
     "_background_usage": {"_delivery", "_errors", "_http", "_usage", "_vocabulary"},
     "_webhooks": {
         "_names",
-        "_wire",
+        "_signing",
         "_errors",
-        "_http",
         "_platform",
         "_vocabulary",
         "_webhook_events",
@@ -91,8 +104,11 @@ CORE = {
         "_webhook_store",
     },
     "_handlers": {"_vocabulary", "_webhook_events", "_webhooks", "webhooks"},
+    "_signature_checks": {"_base_path", "_errors", "_platform", "_signing", "_verify"},
     "_client": {
+        "_signature_checks",
         "_background_usage",
+        "_base_path",
         "_stream_meter",
         "_names",
         "_verify",
@@ -107,6 +123,7 @@ CORE = {
         "_options",
         "_platform",
         "_routes",
+        "_signing",
         "_status",
         "_usage",
         "_version",
@@ -115,18 +132,38 @@ CORE = {
         "_webhook_store",
         "_webhooks",
     },
-    "adapter": {"_names", "_routes", "_wire", "_errors", "_vocabulary", "_webhooks"},
+    "adapter": {
+        "_client",
+        "_context",
+        "_names",
+        "_routes",
+        "_wire",
+        "_errors",
+        "_vocabulary",
+        "_warnings",
+        "_webhooks",
+    },
     "testing": {
         "_names",
-        "_webhook_signing",
+        "_signing",
         "_wire",
         "_client",
         "_http",
         "_platform",
+        "_testing_keys",
         "_vocabulary",
     },
+    "_testing_keys": {"_names", "_signing", "_wire"},
 }
-CORE["__init__"] = set(CORE) - {"__init__", "_names", "_options", "adapter", "testing", "webhooks"}
+CORE["__init__"] = set(CORE) - {
+    "__init__",
+    "_names",
+    "_options",
+    "_testing_keys",
+    "adapter",
+    "testing",
+    "webhooks",
+}
 
 # Framework adapters are built on the public API alone: the package's exported
 # names, the adapter toolkit, and the two protocol-level middlewares.
@@ -139,9 +176,23 @@ ADAPTERS = {
     "fastapi": ({"asgi"}, {"fastapi", "starlette"}),
     "flask": ({"adapter", "wsgi"}, {"flask"}),
     "django": ({"adapter", "wsgi"}, {"django", "asgiref"}),
+    "drf": ({"django"}, {"rest_framework"}),
+    "litestar": ({"adapter", "asgi"}, {"litestar"}),
+    "quart": ({"adapter", "asgi"}, {"quart"}),
 }
 CORE_THIRD_PARTY = {"cryptography"}
-FRAMEWORKS = {"fastapi", "starlette", "flask", "django", "werkzeug", "pydantic", "asgiref"}
+FRAMEWORKS = {
+    "fastapi",
+    "starlette",
+    "flask",
+    "django",
+    "werkzeug",
+    "pydantic",
+    "asgiref",
+    "litestar",
+    "quart",
+    "rest_framework",
+}
 
 
 def modules() -> dict[str, ast.Module]:
@@ -417,7 +468,7 @@ def test_wire_words_are_spelled_only_in_the_constants_modules(path: Path) -> Non
     if path.name in VOCABULARY_FILES:
         return
     words = _wire_words()
-    header = re.compile(r"(x-fs-[a-z0-9-]+|webhook-(id|timestamp|signature))", re.IGNORECASE)
+    header = re.compile(r"(x-fs-[a-z0-9-]+|x-fs-webhook-(id|timestamp|signature))", re.IGNORECASE)
     tree = ast.parse(path.read_text())
     skipped = _docstrings(tree) | _export_names(tree)
     spelled = [

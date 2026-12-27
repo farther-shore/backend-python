@@ -5,19 +5,14 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-import math
-import re
-import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Any, Union
 
-from . import _names, _wire
-from ._errors import ConfigurationError, FartherShoreError, WebhookVerificationError
-from ._http import HTTPClient, HTTPRequest
-from ._platform import Accepts, Config, Environment, Flight
+from . import _names, _signing
+from ._errors import FartherShoreError, WebhookVerificationError
+from ._platform import Accepts, Config, Environment
 from ._vocabulary import (
     EnvironmentKind,
     ErrorCode,
@@ -35,27 +30,19 @@ from ._webhook_events import (
     envelope_valid,
     parse_label,
 )
-from ._webhook_signing import (
-    TOLERANCE_SECONDS,
-    lower,
-    matching_secrets,
-    secret_key_bytes,
-    signed_fields,
-)
-from ._webhook_store import WebhookClaim, WebhookResponse, WebhookStore
+from ._webhook_signing import WebhookDelivery, check_delivery, lower
+from ._webhook_store import WebhookClaim, WebhookRejection, WebhookResponse, WebhookStore
 
 MAX_BODY_BYTES = 1024 * 1024
 
-_SECRETS_PATH = "/v1/runtime/webhook-secrets"
-_SECRETS_TIMEOUT = 5.0
-_SECRETS_MAX_CACHE = 300.0
-_SECRETS_FORCED_REFRESH = 10.0
-_SECRETS_FAILURE_BACKOFF = 5.0
-_SCOPE = re.compile(r"(all|production|non-production|kind:[^:]+|env:.+)", re.DOTALL)
-# Secret scopes that cover a whole kind of environment.
+# Key scopes that cover a whole kind of environment.
 _SCOPE_ALL = "all"
 _SCOPE_NON_PRODUCTION = "non-production"
 _SCOPE_KIND = "kind:"
+# The observers, as a failure of one is logged.
+_ON_UNKNOWN = "on_unknown"
+_ON_REJECTED = "on_rejected"
+_ON_DUPLICATE = "on_duplicate"
 # How a delivery that failed its signature check is answered.
 _VERIFICATION_STATUS = {
     WebhookVerificationReason.MISSING_HEADERS: 400,
@@ -66,6 +53,8 @@ _VERIFICATION_STATUS = {
 
 
 WebhookHandler = Callable[[WebhookEvent[Any]], Union[Awaitable[None], None]]
+RejectionObserver = Callable[[WebhookRejection], Union[Awaitable[None], None]]
+_Refusal = Union[ErrorCode, WebhookVerificationReason]
 
 
 @dataclass(frozen=True)
@@ -92,7 +81,7 @@ class Authorization:
     @classmethod
     def of(cls, config: Config) -> Authorization:
         return cls(
-            business_id=config.business_id,
+            business_id=config.identity.business_id,
             scope=config.scope,
             environments=config.environments,
             accepts=config.accepts,
@@ -100,78 +89,66 @@ class Authorization:
         )
 
 
-@dataclass(frozen=True)
-class _Secret:
-    secret: str
-    scope: str = ""
-    environment_ids: tuple[str | None, ...] = ()
+class _Rejected(Exception):
+    """A delivery to refuse before any handler runs."""
+
+    def __init__(self, reason: _Refusal, detail: str | None = None) -> None:
+        super().__init__(reason.value)
+        self.rejection = WebhookRejection(reason, detail)
 
 
-def _rejected(code: ErrorCode, delivery_id: str | None = None) -> WebhookResponse:
+def _refused(code: ErrorCode, delivery_id: str) -> WebhookResponse:
+    """Ask for a redelivery of an event that was accepted but not handled."""
     status = status_for_code(code)
     assert status is not None
-    body: dict[str, Any] = {_names.FIELD_ERROR: code.value}
-    if delivery_id is not None:
-        body[_names.FIELD_ID] = delivery_id
-    return WebhookResponse(status=status, body=body)
-
-
-def _unverified(reason: WebhookVerificationReason) -> WebhookResponse:
     return WebhookResponse(
-        status=_VERIFICATION_STATUS[reason], body={_names.FIELD_ERROR: reason.value}
+        status=status, body={_names.FIELD_ERROR: code.value, _names.FIELD_ID: delivery_id}
     )
+
+
+def _rejection_status(reason: _Refusal) -> int:
+    if isinstance(reason, WebhookVerificationReason):
+        return _VERIFICATION_STATUS[reason]
+    status = status_for_code(reason)
+    assert status is not None
+    return status
 
 
 class Receiver:
     """Answers the webhook path for one client.
 
-    Signing secrets are read with the secret key and reused for at most five
-    minutes. A signature that matches none of them refreshes them once, at
-    most every ten seconds, so a rotated secret is picked up. Nothing is
+    A delivery verifies against the trusted platform roots and must name this
+    client's secret key, so nothing is fetched to verify it. Nothing is
     remembered between deliveries.
     """
 
     def __init__(
         self,
         *,
-        secret_key: str,
-        api_url: str,
-        transport: HTTPClient,
+        key_id: str,
+        roots: Sequence[_signing.PlatformRoot],
         authorization: Callable[[str | None], Authorization],
-        explicit_secrets: Sequence[str] | None,
         store: WebhookStore | None,
         now: Callable[[], float],
         logger: logging.Logger,
     ) -> None:
-        self._secret_key = secret_key
-        self._api_url = api_url
-        self._transport = transport
+        self._key_id = key_id
+        self._roots = roots
         self._authorization = authorization
         self._now = now
         self._logger = logger
         self._store = store
-        self._explicit: list[_Secret] | None = None
-        if explicit_secrets is not None:
-            if isinstance(explicit_secrets, str) or not explicit_secrets:
-                raise ConfigurationError("webhook_secrets must list at least one signing secret")
-            for secret in explicit_secrets:
-                try:
-                    secret_key_bytes(secret)
-                except (ValueError, AttributeError):
-                    raise ConfigurationError(
-                        "a configured webhook signing secret is empty or malformed"
-                    ) from None
-            self._explicit = [_Secret(secret) for secret in explicit_secrets]
         self.handlers: dict[str, WebhookHandler] = {}
         self.on_unknown: WebhookHandler | None = None
-        self._lock = threading.Lock()
-        self._cached: tuple[dict[str, Any], float] | None = None
-        self._last_forced = -math.inf
-        self._failed: tuple[Exception, float] | None = None
-        self._flight: Flight[dict[str, Any]] = Flight()
+        self.on_rejected: RejectionObserver | None = None
+        self.on_duplicate: WebhookHandler | None = None
 
-    def handle(self, method: str, headers: Mapping[str, str], body: bytes) -> WebhookResponse:
+    def handle(
+        self, method: str, headers: Mapping[str, str], body: bytes | None
+    ) -> WebhookResponse:
         routed = self._prepare(method, headers, body)
+        if isinstance(routed, _Rejected):
+            return self._reject(routed.rejection)
         if isinstance(routed, WebhookResponse):
             return routed
         event, store, token = routed.event, self._store, None
@@ -180,12 +157,17 @@ class Receiver:
                 claim = _run(store.claim, event.id)
             except Exception:
                 return self._store_unavailable(event)
+            if _is_repeat(claim):
+                self._observe(_ON_DUPLICATE, self.on_duplicate, event)
+                return _acknowledged(WebhookOutcome.DUPLICATE, event.id)
             answered = self._answer_claim(claim, event)
             if isinstance(answered, WebhookResponse):
                 return answered
             token = answered
         try:
-            if routed.handler is not None:
+            if routed.outcome is WebhookOutcome.UNKNOWN_TYPE:
+                self._observe(_ON_UNKNOWN, self.on_unknown, event)
+            elif routed.handler is not None:
                 _run(routed.handler, event)
         except Exception:
             self._settle(event, token, False)
@@ -194,9 +176,11 @@ class Receiver:
         return _acknowledged(routed.outcome, event.id)
 
     async def handle_async(
-        self, method: str, headers: Mapping[str, str], body: bytes
+        self, method: str, headers: Mapping[str, str], body: bytes | None
     ) -> WebhookResponse:
         routed = await asyncio.to_thread(self._prepare, method, headers, body)
+        if isinstance(routed, _Rejected):
+            return await self._reject_async(routed.rejection)
         if isinstance(routed, WebhookResponse):
             return routed
         event, store, token = routed.event, self._store, None
@@ -205,12 +189,17 @@ class Receiver:
                 claim = await _run_async(store.claim, event.id)
             except Exception:
                 return self._store_unavailable(event)
+            if _is_repeat(claim):
+                await self._observe_async(_ON_DUPLICATE, self.on_duplicate, event)
+                return _acknowledged(WebhookOutcome.DUPLICATE, event.id)
             answered = self._answer_claim(claim, event)
             if isinstance(answered, WebhookResponse):
                 return answered
             token = answered
         try:
-            if routed.handler is not None:
+            if routed.outcome is WebhookOutcome.UNKNOWN_TYPE:
+                await self._observe_async(_ON_UNKNOWN, self.on_unknown, event)
+            elif routed.handler is not None:
                 await _run_async(routed.handler, event)
         except Exception:
             await self._settle_async(event, token, False)
@@ -226,9 +215,7 @@ class Receiver:
         try:
             _run(self._store.settle, event.id, token, processed)
         except Exception:
-            _safe_warn(
-                self._logger.exception, "webhook store could not settle delivery %s", event.id
-            )
+            self._settle_failed(event)
 
     async def _settle_async(
         self, event: WebhookEvent[Any], token: str | None, processed: bool
@@ -238,28 +225,33 @@ class Receiver:
         try:
             await _run_async(self._store.settle, event.id, token, processed)
         except Exception:
-            _safe_warn(
-                self._logger.exception, "webhook store could not settle delivery %s", event.id
-            )
+            self._settle_failed(event)
+
+    def _settle_failed(self, event: WebhookEvent[Any]) -> None:
+        _safe_warn(
+            self._logger.exception,
+            "webhook store could not settle %s (delivery %s)",
+            event.type,
+            event.id,
+        )
 
     def _answer_claim(self, claim: Any, event: WebhookEvent[Any]) -> WebhookResponse | str | None:
-        """Answer a repeat, or return the lease token to settle afterwards."""
+        """Refuse a delivery that is in flight, or return the lease token to settle afterwards."""
         if not isinstance(claim, WebhookClaim):
             # A store that answers something else cannot be trusted either way.
             _safe_warn(
                 self._logger.error,
-                "webhook store returned %s, not a WebhookClaim (delivery %s)",
+                "webhook store returned %s, not a WebhookClaim, for %s (delivery %s)",
                 type(claim).__name__,
+                event.type,
                 event.id,
             )
-            return _rejected(ErrorCode.STORE_UNAVAILABLE, event.id)
+            return _refused(ErrorCode.STORE_UNAVAILABLE, event.id)
         state = claim.state
-        if state is WebhookClaimState.PROCESSED:
-            return _acknowledged(WebhookOutcome.DUPLICATE, event.id)
         if state is WebhookClaimState.IN_FLIGHT:
             # Another delivery of this id is being handled. The platform's
             # retry finds it processed once that one succeeds.
-            return _rejected(ErrorCode.IN_FLIGHT, event.id)
+            return _refused(ErrorCode.IN_FLIGHT, event.id)
         token = claim.token
         if state is WebhookClaimState.FRESH and isinstance(token, str):
             return token
@@ -268,8 +260,13 @@ class Receiver:
     def _store_unavailable(self, event: WebhookEvent[Any]) -> WebhookResponse:
         # A store that cannot answer is not a duplicate signal: ask for a
         # redelivery instead of guessing either way.
-        _safe_warn(self._logger.exception, "webhook store is unavailable (delivery %s)", event.id)
-        return _rejected(ErrorCode.STORE_UNAVAILABLE, event.id)
+        _safe_warn(
+            self._logger.exception,
+            "webhook store is unavailable for %s (delivery %s)",
+            event.type,
+            event.id,
+        )
+        return _refused(ErrorCode.STORE_UNAVAILABLE, event.id)
 
     def _handler_failed(self, event: WebhookEvent[Any]) -> WebhookResponse:
         _safe_warn(
@@ -278,100 +275,106 @@ class Receiver:
             event.type,
             event.id,
         )
-        return _rejected(ErrorCode.HANDLER_ERROR, event.id)
+        return _refused(ErrorCode.HANDLER_ERROR, event.id)
+
+    def _reject(self, rejection: WebhookRejection) -> WebhookResponse:
+        """Answer a delivery that is refused, and tell the observer."""
+        self._observe(_ON_REJECTED, self.on_rejected, rejection)
+        return _rejection_answer(rejection)
+
+    async def _reject_async(self, rejection: WebhookRejection) -> WebhookResponse:
+        await self._observe_async(_ON_REJECTED, self.on_rejected, rejection)
+        return _rejection_answer(rejection)
+
+    def _observer_failed(self, name: str, seen: WebhookEvent[Any] | WebhookRejection) -> None:
+        if isinstance(seen, WebhookRejection):
+            # The delivery id was not verified, so it is not repeated.
+            _safe_warn(
+                self._logger.exception, "%s handler failed (refused: %s)", name, seen.reason.value
+            )
+            return
+        _safe_warn(
+            self._logger.exception,
+            "%s handler failed for %s (delivery %s)",
+            name,
+            seen.type,
+            seen.id,
+        )
+
+    def _observe(
+        self,
+        name: str,
+        observer: Callable[[Any], Any] | None,
+        seen: WebhookEvent[Any] | WebhookRejection,
+    ) -> None:
+        """Call an observer. Its failure never changes the answer."""
+        if observer is None:
+            return
+        try:
+            _run(observer, seen)
+        except Exception:
+            self._observer_failed(name, seen)
+
+    async def _observe_async(
+        self,
+        name: str,
+        observer: Callable[[Any], Any] | None,
+        seen: WebhookEvent[Any] | WebhookRejection,
+    ) -> None:
+        if observer is None:
+            return
+        try:
+            await _run_async(observer, seen)
+        except Exception:
+            self._observer_failed(name, seen)
 
     def _prepare(
-        self, method: str, headers: Mapping[str, str], body: bytes
-    ) -> WebhookResponse | _Routed:
+        self, method: str, headers: Mapping[str, str], body: bytes | None
+    ) -> WebhookResponse | _Rejected | _Routed:
         if method.upper() != _names.METHOD_POST:
-            refused = _rejected(ErrorCode.METHOD_NOT_ALLOWED)
             return WebhookResponse(
-                status=refused.status,
-                body=refused.body,
+                status=_rejection_status(ErrorCode.METHOD_NOT_ALLOWED),
+                body={_names.FIELD_ERROR: ErrorCode.METHOD_NOT_ALLOWED.value},
                 headers={_names.HEADER_ALLOW: _names.METHOD_POST},
             )
-        if len(body) > MAX_BODY_BYTES:
-            return _rejected(ErrorCode.PAYLOAD_TOO_LARGE)
+        if body is None or len(body) > MAX_BODY_BYTES:
+            return _Rejected(
+                ErrorCode.PAYLOAD_TOO_LARGE, f"the body exceeds the {MAX_BODY_BYTES}-byte limit"
+            )
         try:
             return self._verify_and_route(lower(headers), body)
-        except FartherShoreError as error:
-            if error.code is None or error.status is None:
-                raise
-            payload: dict[str, Any] = {_names.FIELD_ERROR: error.code.value}
-            if error.code is ErrorCode.WEBHOOK_SECRET_MISSING:
-                payload[_names.FIELD_MESSAGE] = error.message
-            return WebhookResponse(status=error.status, body=payload)
-        except Exception:
-            _safe_warn(self._logger.exception, "webhook signing secrets could not be loaded")
-            return _rejected(ErrorCode.WEBHOOK_SECRETS_UNAVAILABLE)
-
-    def _verify_and_route(
-        self, headers: Mapping[str, str], body: bytes
-    ) -> WebhookResponse | _Routed:
-        explicit = self._explicit is not None
-
-        def verify(entries: list[_Secret]) -> tuple[str, int, list[_Secret]]:
-            delivery_id, timestamp, matching = matching_secrets(
-                body, headers, [entry.secret for entry in entries], self._now(), TOLERANCE_SECONDS
-            )
-            return delivery_id, timestamp, [e for e in entries if e.secret in matching]
-
-        try:
-            # A delivery that cannot be authentic never costs a platform call.
-            signed_fields(headers, self._now(), TOLERANCE_SECONDS)
-            if self._explicit is not None:
-                secrets = self._explicit
-            else:
-                secrets = self._secrets(force=False)
-            try:
-                delivery_id, timestamp, matching = verify(secrets)
-            except WebhookVerificationError as error:
-                if explicit or error.reason is not WebhookVerificationReason.NO_MATCHING_SIGNATURE:
-                    raise
-                secrets = self._secrets(force=True)
-                delivery_id, timestamp, matching = verify(secrets)
+        except _Rejected as rejected:
+            return rejected
         except WebhookVerificationError as error:
-            return _unverified(error.reason)
+            return _Rejected(error.reason, error.detail)
+        except FartherShoreError as error:
+            if not isinstance(error.code, ErrorCode) or error.status is None:
+                raise
+            # What this key may receive could not be read.
+            return _Rejected(error.code, error.message)
+        except Exception:
+            _safe_warn(self._logger.exception, "a webhook delivery could not be checked")
+            return WebhookResponse(
+                status=_rejection_status(ErrorCode.INTERNAL_ERROR),
+                body={_names.FIELD_ERROR: ErrorCode.INTERNAL_ERROR.value},
+            )
 
-        try:
-            envelope = _wire.loads_strict(body)
-        except (ValueError, RecursionError):
-            return _rejected(ErrorCode.INVALID_JSON)
+    def _verify_and_route(self, headers: Mapping[str, str], body: bytes) -> _Routed:
+        delivery, envelope = check_delivery(
+            body, headers, key_id=self._key_id, roots=self._roots, now=self._now()
+        )
+        self._authorize(envelope)
+        # A body whose id differs from the signed delivery id was re-wrapped.
+        if envelope.get("id") != delivery.id:
+            raise _Rejected(ErrorCode.INVALID_ENVELOPE, "the body names another delivery id")
+        return self._route(envelope, delivery)
 
-        if isinstance(envelope, dict):
-            scoped: list[_Secret] | None = matching
-            if explicit:
-                scoped = None
-            refusal = self._authorize(envelope, scoped)
-            # Reused secrets may predate a new environment the endpoint now
-            # covers: read them once more before refusing.
-            if refusal is not None and refusal.status == 401 and not explicit:
-                try:
-                    _, _, matching = verify(self._secrets(force=True))
-                except WebhookVerificationError:
-                    matching = []
-                refusal = self._authorize(envelope, matching)
-            if refusal is not None:
-                return refusal
-
-        if (
-            not isinstance(envelope, dict)
-            or not isinstance(envelope.get("id"), str)
-            or not isinstance(envelope.get("type"), str)
-            # A body whose id differs from the signed webhook-id was re-wrapped.
-            or envelope["id"] != delivery_id
-        ):
-            return _rejected(ErrorCode.INVALID_ENVELOPE)
-        return self._route(envelope, delivery_id, timestamp)
-
-    def _route(
-        self, envelope: dict[str, Any], delivery_id: str, timestamp: int
-    ) -> WebhookResponse | _Routed:
+    def _route(self, envelope: dict[str, Any], delivery: WebhookDelivery) -> _Routed:
         """Build the event a verified, authorized envelope carries, and find its handler."""
-        raw_type: str = envelope["type"]
+        raw_type = delivery.type
         known = raw_type in DATA_FIELDS or raw_type == TEST_EVENT
         if known and not envelope_valid(envelope):
-            return _rejected(ErrorCode.INVALID_ENVELOPE)
+            raise _Rejected(ErrorCode.INVALID_ENVELOPE, "the event does not have its type's shape")
 
         event_type: WebhookEventType | str = raw_type
         if known:
@@ -383,39 +386,35 @@ class Receiver:
         if not isinstance(data, dict):
             data = {}
         event = WebhookEvent(
-            id=delivery_id,
+            id=delivery.id,
             type=event_type,
             created_at=str(envelope.get("createdAt") or ""),
-            business_id=str(envelope.get("businessId") or ""),
+            business_id=delivery.business_id,
             environment=label,
             data=data,
-            signed_at=datetime.fromtimestamp(timestamp, tz=timezone.utc),
+            signed_at=delivery.signed_at,
         )
 
         if not known:
             # An event type newer than this SDK is always acknowledged, so a
             # platform release never causes a retry storm.
-            observer = None
-            if self.on_unknown is not None:
-                observer = _swallow(self.on_unknown, self._logger)
-            return _Routed(event, observer, WebhookOutcome.UNKNOWN_TYPE)
+            return _Routed(event, None, WebhookOutcome.UNKNOWN_TYPE)
         handler = self.handlers.get(event_type)
         if handler is None:
             return _Routed(event, None, WebhookOutcome.IGNORED)
         return _Routed(event, handler, WebhookOutcome.HANDLED)
 
-    def _authorize(
-        self, envelope: dict[str, Any], matching: list[_Secret] | None
-    ) -> WebhookResponse | None:
+    def _authorize(self, envelope: dict[str, Any]) -> None:
         """Refuse an event for an environment or business this key does not serve."""
-        environment_id = envelope.get("environmentId", "")
-        if not (environment_id is None or isinstance(environment_id, str)) or (
-            "environmentId" not in envelope
-        ):
-            return _rejected(ErrorCode.INVALID_ENVELOPE)
         label = parse_label(envelope.get("environment"))
-        if label is None or label.id != environment_id:
-            return _rejected(ErrorCode.INVALID_ENVELOPE)
+        # The signature check read the id leniently: absent means production.
+        if (
+            "environmentId" not in envelope
+            or label is None
+            or label.id != envelope["environmentId"]
+        ):
+            raise _Rejected(ErrorCode.INVALID_ENVELOPE, "the event's environment is malformed")
+        environment_id = label.id
         authorization = self._authorization(environment_id)
         listed = next((e for e in authorization.environments if e.id == label.id), None)
         # A live id is the environment's identity; its slug, name and branch
@@ -437,7 +436,10 @@ class Receiver:
                 for other in authorization.environments
             )
         if mismatch:
-            return _rejected(ErrorCode.ENVIRONMENT_MISMATCH)
+            raise _Rejected(
+                ErrorCode.ENVIRONMENT_MISMATCH,
+                "the event's environment label contradicts the business's environments",
+            )
         historical = environment_id is not None and listed is None
 
         def covers_kind(scope: str) -> bool:
@@ -447,117 +449,33 @@ class Receiver:
                 or (scope == _SCOPE_NON_PRODUCTION and label.kind is not EnvironmentKind.PRODUCTION)
             )
 
-        # Only a broad scope may authorize an environment that no longer
-        # exists; a scope naming environments keeps exact-id custody.
-        if matching is not None and not any(
-            environment_id in entry.environment_ids or (historical and covers_kind(entry.scope))
-            for entry in matching
-        ):
-            return _rejected(ErrorCode.ENVIRONMENT_MISMATCH)
+        # The signature already names this key as one that may receive the
+        # event. Only a broad scope admits an environment that is gone.
         if not (historical and covers_kind(authorization.scope)) and not (
             authorization.accepts.allows(environment_id)
         ):
-            return _rejected(ErrorCode.ENVIRONMENT_MISMATCH)
+            raise _Rejected(
+                ErrorCode.ENVIRONMENT_MISMATCH, "this secret key does not serve the environment"
+            )
         if not authorization.serves(listed or label):
-            return _rejected(ErrorCode.ENVIRONMENT_MISMATCH)
-        if envelope.get("businessId") != authorization.business_id:
-            return _rejected(ErrorCode.BUSINESS_MISMATCH)
-        return None
-
-    def _secrets(self, *, force: bool) -> list[_Secret]:
-        now = self._now()
-        with self._lock:
-            cached = self._cached
-            fresh = cached is not None and now < cached[1]
-            forced_recently = now - self._last_forced < _SECRETS_FORCED_REFRESH
-            usable = fresh
-            if force:
-                usable = forced_recently
-            if cached is not None and usable:
-                return self._flatten(cached[0], now)
-            if self._failed is not None and now < self._failed[1]:
-                raise self._failed[0]
-        try:
-            body = self._flight.do(self._fetch)
-        except Exception as error:
-            # Unsigned traffic must not turn into a call per request.
-            with self._lock:
-                self._failed = (error, self._now() + _SECRETS_FAILURE_BACKOFF)
-            raise
-        fetched_at = self._now()
-        refresh_after = body.get("refreshAfterSeconds")
-        lifetime = 0.0
-        if isinstance(refresh_after, (int, float)):
-            lifetime = float(refresh_after)
-        with self._lock:
-            self._failed = None
-            if force:
-                # Stamped once the read succeeds, so deliveries that arrive
-                # during it wait for it instead of using the old secrets.
-                self._last_forced = fetched_at
-            self._cached = (body, fetched_at + min(max(0.0, lifetime), _SECRETS_MAX_CACHE))
-        return self._flatten(body, fetched_at)
-
-    def _fetch(self) -> dict[str, Any]:
-        response = self._transport(
-            HTTPRequest(
-                method=_names.METHOD_GET,
-                url=self._api_url + _SECRETS_PATH,
-                headers={
-                    _names.HEADER_AUTHORIZATION: _names.BEARER + self._secret_key,
-                    _names.HEADER_ACCEPT: _names.JSON,
-                },
-                timeout=_SECRETS_TIMEOUT,
+            raise _Rejected(
+                ErrorCode.ENVIRONMENT_MISMATCH,
+                "this client is for another environment, or the preview name it was given "
+                "fits more than one",
             )
-        )
-        if not 200 <= response.status <= 299:
-            raise FartherShoreError(
-                ErrorCode.WEBHOOK_SECRETS_UNAVAILABLE,
-                f"webhook signing secrets could not be read (HTTP {response.status}); check "
-                "the secret key's webhook_secrets permission",
-            )
-        body = _wire.loads_strict(response.body)
-        if not isinstance(body, dict) or not isinstance(body.get("secrets"), list):
-            raise ValueError("malformed webhook secrets response")
-        return body
+        if envelope["businessId"] != authorization.business_id:
+            raise _Rejected(ErrorCode.BUSINESS_MISMATCH)
 
-    @staticmethod
-    def _flatten(body: dict[str, Any], now: float) -> list[_Secret]:
-        secrets: list[_Secret] = []
-        for entry in body["secrets"]:
-            scope, ids = None, None
-            if isinstance(entry, dict):
-                scope, ids = entry.get("scope"), entry.get("environmentIds")
-            # An unknown scope or unresolved ids cannot authorize any event.
-            if (
-                not isinstance(scope, str)
-                or not _SCOPE.fullmatch(scope)
-                or not isinstance(ids, list)
-                or not all(item is None or (isinstance(item, str) and item) for item in ids)
-                or not isinstance(entry.get("secret"), str)
-            ):
-                raise FartherShoreError(
-                    ErrorCode.WEBHOOK_SECRETS_UNAVAILABLE,
-                    "webhook signing secret authorization is missing or invalid",
-                )
-            secrets.append(_Secret(entry["secret"], scope, tuple(ids)))
-            previous, expires = entry.get("previousSecret"), entry.get("previousSecretExpiresAt")
-            if isinstance(previous, str) and previous and isinstance(expires, str):
-                try:
-                    expires_at = datetime.fromisoformat(expires.replace("Z", "+00:00"))
-                except ValueError:
-                    continue
-                if expires_at.tzinfo is None:
-                    expires_at = expires_at.replace(tzinfo=timezone.utc)
-                if expires_at.timestamp() > now:
-                    secrets.append(_Secret(previous, scope, tuple(ids)))
-        if not secrets:
-            raise FartherShoreError(
-                ErrorCode.WEBHOOK_SECRET_MISSING,
-                "no webhook signing secret is available for this key; bind a backend URL or "
-                "create a webhook endpoint within the key's scope",
-            )
-        return secrets
+
+def _is_repeat(claim: object) -> bool:
+    return isinstance(claim, WebhookClaim) and claim.state is WebhookClaimState.PROCESSED
+
+
+def _rejection_answer(rejection: WebhookRejection) -> WebhookResponse:
+    return WebhookResponse(
+        status=_rejection_status(rejection.reason),
+        body={_names.FIELD_ERROR: rejection.reason.value},
+    )
 
 
 def _acknowledged(outcome: WebhookOutcome, delivery_id: str) -> WebhookResponse:
@@ -597,25 +515,3 @@ async def _run_async(function: Callable[..., Any], *args: Any) -> Any:
     if inspect.isawaitable(result):
         return await result
     return result
-
-
-def _swallow(handler: WebhookHandler, logger: logging.Logger) -> WebhookHandler:
-    """Wrap an observer so its failure never changes the acknowledgement."""
-
-    async def quiet_async(pending: Awaitable[None]) -> None:
-        try:
-            await pending
-        except Exception:
-            _safe_warn(logger.exception, "on_unknown handler failed")
-
-    def quiet(event: WebhookEvent[Any]) -> Awaitable[None] | None:
-        try:
-            result = handler(event)
-        except Exception:
-            _safe_warn(logger.exception, "on_unknown handler failed")
-            return None
-        if inspect.isawaitable(result):
-            return quiet_async(result)
-        return None
-
-    return quiet

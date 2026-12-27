@@ -9,7 +9,7 @@ description = "The Farther Shore backend SDK: verify gateway-signed requests and
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "Farther Shore" }]
 keywords = ["farthershore", "api", "billing", "metering", "usage", "asgi", "wsgi"]
 classifiers = [
@@ -18,13 +18,15 @@ classifiers = [
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Framework :: AsyncIO",
   "Framework :: Django",
+  "Framework :: Django :: 5.2",
+  "Framework :: Django :: 6.0",
   "Framework :: FastAPI",
   "Framework :: Flask",
   "Topic :: Internet :: WWW/HTTP",
@@ -36,10 +38,16 @@ dependencies = ["cryptography>=42"]
 # FastAPI imports opentelemetry._logs and uses its positional get_logger API.
 # OTel 1.46 deprecates that import and breaks that call; keep the supported
 # API until FastAPI migrates: https://github.com/fastapi/fastapi/discussions/16870.
-fastapi = ["fastapi>=0.115", "opentelemetry-api>=1.44,<1.46"]
+# FastAPI 0.137.0 and 0.137.1 hide the routes of an included router and have no
+# public function that lists them.
+fastapi = ["fastapi>=0.115,!=0.137.0,!=0.137.1", "opentelemetry-api>=1.44,<1.46"]
 starlette = ["starlette>=0.40"]
 flask = ["flask>=3.0"]
-django = ["django>=4.2"]
+# 5.2 is the oldest Django release still supported.
+django = ["django>=5.2"]
+drf = ["django>=5.2", "djangorestframework>=3.16"]
+litestar = ["litestar>=2.13"]
+quart = ["quart>=0.20"]
 
 [project.urls]
 Homepage = "https://farthershore.com"
@@ -51,7 +59,8 @@ Changelog = "https://github.com/farther-shore/backend-python/blob/main/CHANGELOG
 [dependency-groups]
 dev = [
   "build>=1.2",
-  "django>=4.2",
+  "django>=5.2",
+  "djangorestframework>=3.16",
   "fastapi>=0.115",
   "opentelemetry-api>=1.44,<1.46",
   "flask>=3.0",
@@ -61,6 +70,8 @@ dev = [
   "pytest>=8",
   "ruff==0.17.6",
   "hypercorn>=0.17",
+  "litestar>=2.13",
+  "quart>=0.20",
   "gunicorn>=23",
   "uvicorn>=0.32",
   "waitress>=3",
@@ -83,7 +94,7 @@ filterwarnings = ["error"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
@@ -105,6 +116,8 @@ ignore = [
   "D107", # arguments are documented on the class
   "N818", # FartherShoreError is the name every SDK uses
   "SIM108", # it suggests the conditional expression, which the SDKs never use
+  "UP042", # StrEnum formats differently; the vocabulary's values are compared and sent as str
+  "ASYNC109", # close_async and flush_async take the timeout their blocking forms take
 ]
 
 [tool.ruff.lint.pydocstyle]
@@ -123,14 +136,14 @@ max-statements = 60
 
 [tool.mypy]
 strict = true
-python_version = "3.10"
+python_version = "3.11"
 files = ["src"]
 
 [[tool.mypy.overrides]]
-module = ["django.*", "asgiref.*"]
+module = ["django.*", "asgiref.*", "rest_framework.*"]
 ignore_missing_imports = true
 
 [tool.pyright]
 include = ["src"]
-pythonVersion = "3.10"
+pythonVersion = "3.11"
 typeCheckingMode = "standard"

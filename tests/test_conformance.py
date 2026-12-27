@@ -39,6 +39,9 @@ TARGETS = [
     Target("starlette-uvicorn", reference_apps.starlette_app, servers.Uvicorn),
     Target("fastapi-uvicorn", reference_apps.fastapi_app, servers.Uvicorn, 422),
     Target("django-asgi-uvicorn", reference_apps.django_asgi_app, servers.Uvicorn),
+    Target("litestar-uvicorn", reference_apps.litestar_app, servers.Uvicorn),
+    Target("quart-uvicorn", reference_apps.quart_app, servers.Uvicorn),
+    Target("quart-hypercorn", reference_apps.quart_app, servers.Hypercorn),
     Target("asgi-hypercorn", reference_apps.asgi_app, servers.Hypercorn),
     Target("starlette-hypercorn", reference_apps.starlette_app, servers.Hypercorn),
     Target("fastapi-hypercorn", reference_apps.fastapi_app, servers.Hypercorn, 422),
@@ -55,7 +58,7 @@ TARGETS = [
 
 def test_the_suite_is_the_shared_one() -> None:
     assert SUITE["version"] == 1
-    assert len(SUITE["cases"]) == 12
+    assert len(SUITE["cases"]) == 14
 
 
 @dataclass
@@ -128,6 +131,14 @@ def test_conformance(target: Target, case: dict[str, Any]) -> None:
         caller: Caller | None = CALLER
         if signing == "valid-no-caller":
             caller = None
+        # Another key's id: the request is genuine, but not for this backend.
+        key_ids = None
+        if signing == "valid-other-key":
+            key_ids = ["0" * 64]
+        # Well-formed headers the signature does not cover.
+        sent_as = None
+        if signing == "bad-signature":
+            sent_as = "another-request"
         signed_body = None
         if "signedBody" in request:
             signed_body = request["signedBody"].encode()
@@ -140,6 +151,8 @@ def test_conformance(target: Target, case: dict[str, Any]) -> None:
                     content_type=request.get("contentType"),
                     caller=caller,
                     signed_body=signed_body,
+                    key_ids=key_ids,
+                    sent_as=sent_as,
                 )
             )
         disconnect = request.get("disconnectAfterFirstChunk", False)

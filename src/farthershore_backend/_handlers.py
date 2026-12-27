@@ -1,4 +1,4 @@
-"""Registering webhook handlers on a client, typed by event type."""
+"""Webhook handlers on a client: registering them, typed by event type, and running them."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Any, Literal, TypeVar, Union, overload
 
 from ._vocabulary import WebhookEventType
 from ._webhook_events import WebhookEvent
-from ._webhooks import Receiver, WebhookHandler
+from ._webhooks import Receiver, RejectionObserver, WebhookHandler
 from .webhooks import (
     BalanceData,
     CustomerCreatedData,
@@ -19,6 +19,7 @@ from .webhooks import (
     SubscriptionCreatedData,
     SubscriptionUpdatedData,
     UsageThresholdReachedData,
+    WebhookResponse,
     WebhookTestData,
 )
 
@@ -28,7 +29,7 @@ _Registrar = Callable[[_Handler[_Data]], _Handler[_Data]]
 
 
 class WebhookHandlers:
-    """The part of :class:`Client` that registers webhook handlers."""
+    """The part of :class:`Client` that registers webhook handlers and answers deliveries."""
 
     _webhooks: Receiver
 
@@ -130,3 +131,41 @@ class WebhookHandlers:
         """
         self._webhooks.on_unknown = handler
         return handler
+
+    def on_rejected(self, handler: RejectionObserver) -> RejectionObserver:
+        """Register an observer for deliveries refused before any handler ran.
+
+        It receives a :class:`~farthershore_backend.webhooks.WebhookRejection`
+        that says why, to log or to count. The answer to the delivery is the
+        same whatever the observer does.
+        """
+        self._webhooks.on_rejected = handler
+        return handler
+
+    def on_duplicate(self, handler: WebhookHandler) -> WebhookHandler:
+        """Register an observer for repeats the webhook store had already seen.
+
+        It needs a ``webhook_store``: without one, nothing is remembered and
+        every delivery runs its handler. The repeat is acknowledged whatever
+        the observer does.
+        """
+        self._webhooks.on_duplicate = handler
+        return handler
+
+    def handle_webhook(
+        self, method: str, headers: Mapping[str, str], body: bytes | None
+    ) -> WebhookResponse:
+        """Answer a request for the webhook path.
+
+        The middleware calls it. Call it yourself only when integrating a
+        framework that has no adapter. Pass ``None`` for a body larger than
+        :data:`farthershore_backend.adapter.WEBHOOK_MAX_BODY_BYTES` that you
+        stopped reading.
+        """
+        return self._webhooks.handle(method, headers, body)
+
+    async def handle_webhook_async(
+        self, method: str, headers: Mapping[str, str], body: bytes | None
+    ) -> WebhookResponse:
+        """Like :meth:`handle_webhook`, without blocking the event loop."""
+        return await self._webhooks.handle_async(method, headers, body)

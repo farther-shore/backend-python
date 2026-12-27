@@ -3,80 +3,29 @@ from __future__ import annotations
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from conftest import load
 from farthershore_backend import _wire, body_hash_exempt
 
-VECTORS = load("signing-vectors.json")
-PUBLIC = _wire.public_key_from_jwk(VECTORS["key"]["publicJwk"])
-PRIVATE = Ed25519PrivateKey.from_private_bytes(
-    _wire.decode_base64url(VECTORS["key"]["privateJwk"]["d"])
+
+def test_a_signature_verifies_only_the_text_it_was_made_for() -> None:
+    private = Ed25519PrivateKey.generate()
+    signature = _wire.sign("method:GET", private)
+    assert _wire.verify("method:GET", signature, private.public_key())
+    assert not _wire.verify("method:GET ", signature, private.public_key())
+    assert _wire.verify("method:GET", "AAAA", private.public_key()) is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "not base64!", "+_8", "/w", "_w==", "_w\n", " _w", "_x", "A", "AAAAA", "é", "\udcff"],
 )
-
-
-def canonical(vector: dict) -> str:
-    given = vector["input"]
-    if vector["streamingExempt"]:
-        body_hash = _wire.STREAMING_BODY_HASH
-    elif vector["bodyUtf8"]:
-        body_hash = _wire.hash_body(vector["bodyUtf8"].encode())
-    else:
-        body_hash = _wire.EMPTY_BODY_SHA256
-    assert body_hash == given["bodyHash"]
-    context_hash = _wire.hash_body((vector.get("contextTokenUtf8") or "").encode())
-    assert context_hash == given["contextHash"]
-    return _wire.canonical_string(
-        method=given["method"],
-        path=given["path"],
-        query=given["query"],
-        body_hash=body_hash,
-        request_id=given["requestId"],
-        timestamp=given["timestamp"],
-        business_id=given["businessId"],
-        backend_id=given["backendId"],
-        route_id=given["routeId"],
-        policy_version=given["policyVersion"],
-        context_hash=context_hash,
-        environment_id=given["environmentId"],
-    )
-
-
-def test_there_are_vectors() -> None:
-    assert len(VECTORS["vectors"]) >= 5
-
-
-@pytest.mark.parametrize("vector", VECTORS["vectors"], ids=lambda v: v["name"])
-def test_signing_vector(vector: dict) -> None:
-    text = canonical(vector)
-    assert text == vector["expectedCanonicalString"]
-    assert _wire.verify(text, vector["expectedSignatureB64Url"], PUBLIC)
-    assert _wire.sign(text, PRIVATE) == vector["expectedSignatureB64Url"]
-    assert not _wire.verify(text + " ", vector["expectedSignatureB64Url"], PUBLIC)
-
-
-def test_method_is_upper_cased_in_the_canonical_string() -> None:
-    vector = VECTORS["vectors"][0]
-    lowered = {**vector, "input": {**vector["input"], "method": vector["input"]["method"].lower()}}
-    assert canonical(lowered) == vector["expectedCanonicalString"]
-
-
-def test_verify_refuses_malformed_input() -> None:
-    vector = VECTORS["vectors"][0]
-    text, signature = vector["expectedCanonicalString"], vector["expectedSignatureB64Url"]
+def test_base64url_has_one_spelling(text: str) -> None:
     with pytest.raises(ValueError):
-        _wire.verify(text, "not base64!", PUBLIC)
-    with pytest.raises(ValueError):
-        _wire.verify(text, signature.replace("-", "+").replace("_", "/") + "+", PUBLIC)
-    assert _wire.verify(text, "AAAA", PUBLIC) is False
-    x = VECTORS["key"]["publicJwk"]["x"]
-    for bad in (
-        {"kty": "RSA", "crv": "Ed25519", "x": x},
-        {"kty": "OKP", "crv": "P-256", "x": x},
-        {"kty": "OKP", "crv": "Ed25519", "x": "AAAA"},
-        {"kty": "OKP", "crv": "Ed25519"},
-        "nope",
-    ):
-        with pytest.raises(ValueError):
-            _wire.public_key_from_jwk(bad)
+        _wire.decode_base64url(text)
+
+
+def test_base64url_round_trips() -> None:
+    for raw in (b"\xff", b"\x00\x00", b"abc", bytes(range(64))):
+        assert _wire.decode_base64url(_wire.encode_base64url(raw)) == raw
 
 
 @pytest.mark.parametrize(

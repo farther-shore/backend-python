@@ -14,9 +14,9 @@ from __future__ import annotations
 import io
 import logging
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import replace
 from types import TracebackType
 from typing import Any, Union
-from urllib.parse import quote
 
 from . import (
     MAX_BODY_BYTES,
@@ -30,7 +30,9 @@ from . import (
 
 __all__ = [
     "FartherShoreMiddleware",
+    "abandon",
     "drain",
+    "drain_chunked_webhook",
     "get_context",
     "headers",
     "read_body",
@@ -44,6 +46,7 @@ StartResponse = Callable[..., Callable[[bytes], object]]
 WSGIApp = Callable[[Environ, StartResponse], Iterable[bytes]]
 
 _ENVIRON_KEY = adapter.CONTEXT_KEY + ".context"
+_RESPONSE_KEY = adapter.CONTEXT_KEY + ".response"
 _logger = logging.getLogger(__package__)
 _HTTP_PREFIX = "HTTP_"
 _PLATFORM_PREFIX = _HTTP_PREFIX + adapter.PLATFORM_HEADER_PREFIX.upper().replace("-", "_")
@@ -58,9 +61,13 @@ _CONTENT_TYPE = "CONTENT_TYPE"
 _CONTENT_LENGTH = "CONTENT_LENGTH"
 _INPUT = "wsgi.input"
 _INPUT_TERMINATED = "wsgi.input_terminated"
+_FILE_WRAPPER = "wsgi.file_wrapper"
 _REQUEST_METHOD = "REQUEST_METHOD"
 _RESPONSE_CONTENT_TYPE = "Content-Type"
 _RESPONSE_CONTENT_LENGTH = "Content-Length"
+# How much more of a chunked webhook over the size limit is read and discarded.
+_WEBHOOK_DRAIN_BYTES = 2 * adapter.WEBHOOK_MAX_BODY_BYTES
+_DISCARD_CHUNK = 64 * 1024
 _REASONS = {
     200: "OK",
     400: "Bad Request",
@@ -90,6 +97,23 @@ def get_context(environ: Any) -> Context | None:
     return None
 
 
+def abandon(environ: Any) -> None:
+    """Drop the usage a request reported, when its handler failed unanswered.
+
+    A framework that turns an unhandled exception into a 500 inside the app
+    never lets the middleware see it. Call this from the framework's hook for
+    such an exception, as the Flask extension does, so that the caller is not
+    billed for a response the handler never produced.
+    """
+    environ = getattr(environ, "environ", environ)
+    context = get_context(environ)
+    if context is None:
+        return
+    state = environ.get(_RESPONSE_KEY)
+    if isinstance(state, adapter.ResponseState):
+        adapter.abandon(state, context)
+
+
 def _text(value: str) -> str:
     # WSGI hands over header and path bytes decoded as latin-1.
     return value.encode("latin-1", "replace").decode("utf-8", "surrogateescape")
@@ -108,7 +132,7 @@ def target(environ: Environ) -> tuple[str, str]:
             path, _, query = raw.partition("?")
             return _text(path), _text(query)
     path = environ.get(_SCRIPT_NAME, "") + environ.get(_PATH_INFO, "")
-    encoded = quote(path.encode("latin-1", "replace"), safe="/!$&'()*+,;=:@")
+    encoded = adapter.quote_path(path.encode("latin-1", "replace"))
     return encoded or "/", _text(environ.get(_QUERY_STRING, ""))
 
 
@@ -133,6 +157,9 @@ def read_body(environ: Environ, limit: int) -> bytes | None:
 
     Returns ``None``, without buffering, when the body is larger than
     ``limit``.
+
+    Raises:
+        FartherShoreError: Fewer bytes are left than the request declared.
     """
     declared = adapter.declared_length(environ.get(_CONTENT_LENGTH) or None)
     stream = environ.get(_INPUT)
@@ -142,6 +169,10 @@ def read_body(environ: Environ, limit: int) -> bytes | None:
             return None
         if stream is not None and declared:
             body = stream.read(declared)
+        if len(body) < declared:
+            # Something read the body before the SDK did. Verifying what is
+            # left would accept a body added to a request signed as empty.
+            raise adapter.already_read(declared - len(body))
     elif environ.get(_INPUT_TERMINATED) and stream is not None:
         body = stream.read(limit + 1)
         if len(body) > limit:
@@ -162,10 +193,30 @@ def drain(environ: Environ, limit: int = 64 * 1024) -> None:
     declared = adapter.declared_length(environ.get(_CONTENT_LENGTH) or None)
     stream = environ.get(_INPUT)
     if declared and declared <= limit and stream is not None:
-        try:
-            stream.read(declared)
-        except Exception as error:
-            _logger.debug("an unread request body could not be discarded: %s", error)
+        _discard(stream, declared)
+
+
+def drain_chunked_webhook(environ: Environ) -> None:
+    """Discard a bounded rest of a chunked webhook that is over the size limit.
+
+    Its size is only known once it has been read that far, while the sender is
+    still sending. A body that declares its length is refused unread instead.
+    """
+    stream = environ.get(_INPUT)
+    if environ.get(_INPUT_TERMINATED) and not environ.get(_CONTENT_LENGTH) and stream is not None:
+        _discard(stream, _WEBHOOK_DRAIN_BYTES)
+
+
+def _discard(stream: Any, size: int) -> None:
+    """Read up to ``size`` bytes for nothing, a little at a time."""
+    try:
+        while size > 0:
+            chunk = stream.read(min(size, _DISCARD_CHUNK))
+            if not chunk:
+                return
+            size -= len(chunk)
+    except Exception as error:
+        _logger.debug("an unread request body could not be discarded: %s", error)
 
 
 def strip_platform_headers(environ: Environ) -> None:
@@ -222,39 +273,37 @@ class FartherShoreMiddleware:
         path, query = target(environ)
         request_headers = headers(environ)
         method = environ.get(_REQUEST_METHOD, _GET)
-        if path == adapter.WEBHOOK_PATH:
+        if self.client.public_path(path) == adapter.WEBHOOK_PATH:
             return self._webhook(environ, start_response, method, request_headers)
 
         state = adapter.ResponseState()
         body: bytes | None = None
         exempt = False
+        unread = IncomingRequest(
+            method=method, path=path, raw_query=query, headers=request_headers, response=state
+        )
         try:
-            # An unsigned request is refused before any of its body is read.
-            if request_headers.get(adapter.SIGNATURE_HEADER):
-                if body_hash_exempt(request_headers.get(adapter.CONTENT_TYPE_HEADER)):
-                    exempt = True
-                else:
-                    body = read_body(environ, MAX_BODY_BYTES)
-                    if body is None:
-                        raise adapter.too_large()
+            # A request whose headers do not carry a valid signature is
+            # refused before any of its body is read.
+            proof = self.client.check_signature(unread)
+            if body_hash_exempt(request_headers.get(adapter.CONTENT_TYPE_HEADER)):
+                exempt = True
+            else:
+                body = read_body(environ, MAX_BODY_BYTES)
+                if body is None:
+                    raise adapter.too_large()
             context = self.client.verify_request(
-                IncomingRequest(
-                    method=method,
-                    path=path,
-                    raw_query=query,
-                    headers=request_headers,
-                    body=body,
-                    body_exempt=exempt,
-                    response=state,
-                )
+                replace(unread, body=body, body_exempt=exempt, proof=proof)
             )
         except FartherShoreError as error:
             if body is None:
                 drain(environ)
+            adapter.log_refused(self.client, error)
             return _respond(start_response, *adapter.refusal(error))
 
         strip_platform_headers(environ)
         environ[_ENVIRON_KEY] = context
+        environ[_RESPONSE_KEY] = state
 
         def start_with_usage(
             status: str, response_headers: list[tuple[str, str]], exc_info: _ExcInfo | None = None
@@ -278,16 +327,16 @@ class FartherShoreMiddleware:
         except FartherShoreError as error:
             try:
                 if not state.is_open() or not adapter.answers(error):
-                    _abandon(state, context)
+                    adapter.abandon(state, context)
                     raise
                 return refuse(error)
             finally:
                 context.finish()
         except BaseException:
-            _abandon(state, context)
+            adapter.abandon(state, context)
             context.finish()
             raise
-        return _Body(result, context, state, refuse)
+        return _watched(environ, result, context, state, refuse)
 
     def _webhook(
         self,
@@ -298,9 +347,12 @@ class FartherShoreMiddleware:
     ) -> Iterable[bytes]:
         body: bytes | None = b""
         if method == _POST:
-            body = read_body(environ, adapter.WEBHOOK_MAX_BODY_BYTES)
-        if body is None:
-            return _respond(start_response, *adapter.payload_too_large())
+            try:
+                body = read_body(environ, adapter.WEBHOOK_MAX_BODY_BYTES)
+            except FartherShoreError as error:
+                return _respond(start_response, *adapter.refusal(error))
+            if body is None:
+                drain_chunked_webhook(environ)
         response = self.client.handle_webhook(method, request_headers, body)
         return _respond(
             start_response,
@@ -308,13 +360,6 @@ class FartherShoreMiddleware:
             adapter.json_body(response.body),
             dict(response.headers),
         )
-
-
-def _abandon(state: adapter.ResponseState, context: Context) -> None:
-    """Drop usage stamped for a response that was never sent."""
-    if state.is_open():
-        state.start()
-        context.discard()
 
 
 class _Body:
@@ -344,11 +389,11 @@ class _Body:
             yield from self._result
         except FartherShoreError as error:
             if not self._state.is_open() or not adapter.answers(error):
-                _abandon(self._state, self._context)
+                adapter.abandon(self._state, self._context)
                 raise
             yield from self._refuse(error)
         except BaseException:
-            _abandon(self._state, self._context)
+            adapter.abandon(self._state, self._context)
             raise
         finally:
             self.close()
@@ -362,5 +407,35 @@ class _Body:
             if close is not None:
                 close()
         finally:
-            _abandon(self._state, self._context)
+            adapter.abandon(self._state, self._context)
             self._context.finish()
+
+
+def _watched(
+    environ: Environ,
+    result: Iterable[bytes],
+    context: Context,
+    state: adapter.ResponseState,
+    refuse: Callable[[FartherShoreError], list[bytes]],
+) -> Iterable[bytes]:
+    """Return the app's body in a form that settles the request when it ends."""
+    wrapper = environ.get(_FILE_WRAPPER)
+    if isinstance(wrapper, type) and isinstance(result, wrapper) and not state.is_open():
+        # A server recognises its own file wrapper by type and sends the file
+        # itself. The response has started and a file reports nothing more, so
+        # the request is settled now and the wrapper handed on untouched.
+        context.finish()
+        return result
+    if hasattr(result, "__len__"):
+        return _SizedBody(result, context, state, refuse)
+    return _Body(result, context, state, refuse)
+
+
+class _SizedBody(_Body):
+    """A body whose number of parts is known, as the app's own was.
+
+    A server sets ``Content-Length`` itself for a body of one part.
+    """
+
+    def __len__(self) -> int:
+        return len(self._result)  # type: ignore[arg-type]

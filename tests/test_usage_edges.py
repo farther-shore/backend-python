@@ -61,7 +61,7 @@ def test_a_meter_named_twice_is_delivered_as_one_measurement(
         Usage(meter="tokens", values={"output": 2}),
         Usage(meter="tokens", values={"output": 3, "input": 1}),
     )
-    assert platform.bodies["/v1/metering/events"][-1]["measurements"] == [
+    assert platform.bodies["/_fs/usage/reports"][-1]["measurements"] == [
         {"meter": "tokens", "values": {"input": 1, "output": 5}}
     ]
 
@@ -78,14 +78,18 @@ def test_a_total_too_large_to_be_exact_is_refused(
     assert stamped(platform, state)["rawDimsUnits"] == {"bytes": 2**53 - 1}
 
 
-def test_units_alone_cannot_follow_the_response(
+def test_units_alone_can_follow_the_response(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
     context, state = verified(platform, client, clock)
     state.start()
-    with pytest.raises(ReportError):
-        context.report(Usage(units_consumed={"usd": "1"}))
-    assert platform.reports == []
+    result = context.report(Usage(units_consumed={"usd": "1"}))
+    assert result.transport is Transport.POST_STREAM
+    (event,) = platform.bodies["/_fs/usage/reports"]
+    assert (event["meters"], event["unitsConsumed"]) == ({}, {"usd": "1"})
+    assert not event.keys() & {"measurements", "measurementsVersion"}
+    (report,) = platform.reports
+    assert (report.usage, report.units_consumed) == ({}, {"usd": "1"})
 
 
 def test_discard_drops_usage_stamped_for_a_response_never_sent(
@@ -176,7 +180,7 @@ def test_a_cancelled_report_is_still_delivered(platform: Platform, clock: Clock)
     real = platform.transport
 
     def slow(request: Any) -> Any:
-        if request.url.endswith("/v1/metering/events"):
+        if request.url.endswith("/_fs/usage/reports"):
             release.wait(5)
         return real(request)
 
@@ -247,7 +251,7 @@ def test_the_test_kit_reads_usage_the_way_the_platform_does(platform: Platform) 
         return platform.transport(
             HTTPRequest(
                 "POST",
-                platform.url + "/v1/metering/events",
+                platform.report_url,
                 headers={
                     "Authorization": f"Bearer {platform.secret_key}",
                     "x-fs-metering-sig": _wire.hmac_base64url(signed or body, platform.secret_key),
@@ -315,7 +319,7 @@ def test_abandoned_post_stream_delivery_warns_once(
 
     def transport(request: Any) -> Any:
         nonlocal sent
-        if request.url.endswith("/v1/metering/events"):
+        if request.url.endswith("/_fs/usage/reports"):
             sent += 1
             entered.set()
             assert release.wait(5)
@@ -362,7 +366,7 @@ def test_automatic_finish_delivery_has_one_code_only_warning(
 
     def transport(request: Any) -> Any:
         nonlocal sent
-        if request.url.endswith("/v1/metering/events"):
+        if request.url.endswith("/_fs/usage/reports"):
             sent += 1
             if status == 0:
                 raise OSError("raw transport detail: secret")
@@ -449,7 +453,7 @@ def test_failed_delivery_warning_runs_after_settlement_and_can_reenter_close(
             raise RuntimeError("builder warning failed")
 
     def transport(request: Any) -> Any:
-        if request.url.endswith("/v1/metering/events"):
+        if request.url.endswith("/_fs/usage/reports"):
             return unavailable(400)
         return real(request)
 

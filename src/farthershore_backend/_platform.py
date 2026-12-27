@@ -1,39 +1,39 @@
-"""Configuration and public keys loaded from the Farther Shore API."""
+"""Configuration loaded from the Farther Shore API."""
 
 from __future__ import annotations
 
 import threading
-from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, Generic, TypeVar
-
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from typing import Any, Final
 
 from . import _names, _wire
-from ._environments import EnvironmentSelector, narrowing
+from ._environments import EnvironmentSelector
 from ._errors import FartherShoreError
+from ._flight import Flight
+from ._fork import renew_after_fork
 from ._http import HTTPClient, HTTPRequest, HTTPResponse
 from ._vocabulary import SECRET_KEY_ENV, EnvironmentKind, ErrorCode
 
 BOOTSTRAP_PATH = "/v1/runtime/bootstrap"
 
-BOOTSTRAP_TIMEOUT = 10.0
-JWKS_TIMEOUT = 5.0
+# How long a load may take, in seconds, and how long a request waits for one it
+# cannot do without.
+LOAD_DEADLINE: Final = 10.0
+# How long a request waits for a load while the cached configuration will do.
+# The load goes on without it.
+REFRESH_DEADLINE: Final = 2.0
+# How long after a failed due refresh the next one waits. It only spares
+# requests the wait: nothing depends on it being remembered.
+REFRESH_PAUSE: Final = 30.0
+# With nothing usable to serve, a failure is answered again for this long, so
+# traffic that arrives while the platform is down is not one call each.
+FAILURE_PAUSE: Final = 5.0
 
-BOOTSTRAP_MIN_REFRESH = 30.0
-BOOTSTRAP_MAX_STALE = 300.0
-
-JWKS_CACHE_TTL = 300.0
-JWKS_HARD_STALE = 900.0
-JWKS_NEGATIVE_CACHE = 30.0
-JWKS_MAX_NEGATIVE = 1000
-# After a failed call the platform is left alone for this long, so traffic
-# that arrives while it is down cannot turn into one platform call each.
-FAILURE_BACKOFF = 5.0
-# With fresh keys, a key id that is not among them is looked up at most this
-# often, whatever the id.
-JWKS_UNKNOWN_KEY_INTERVAL = 10.0
+BOOTSTRAP_MIN_REFRESH: Final = 30.0
+# How long past its due refresh a configuration may be used while refreshing
+# keeps failing.
+BOOTSTRAP_MAX_STALE: Final = 300.0
 
 KNOWN_RUNTIME_CODES = frozenset(
     {
@@ -59,10 +59,11 @@ KNOWN_RUNTIME_CODES = frozenset(
     }
 )
 
-T = TypeVar("T")
 _ENVIRONMENT_KINDS = frozenset(kind.value for kind in EnvironmentKind)
 # The key of "accepts" that says whether production is served.
 _ACCEPTS_PRODUCTION = EnvironmentKind.PRODUCTION.value
+# How the scope of a key for named environments starts.
+_SCOPE_ENVIRONMENT = "env:"
 
 
 class WouldBlock(Exception):
@@ -126,32 +127,69 @@ class DeclaredRoute:
 
 
 @dataclass(frozen=True)
-class Config:
-    environments: tuple[Environment, ...]
+class Identity:
+    """The deployment a client is: its business, its backend and, when known, its environment.
+
+    Attributes:
+        exact: Whether the client is for the one environment ``environment_id``.
+        environment_epoch: The version of that environment. An environment
+            deleted and created again under its old name has another one.
+    """
+
     business_id: str
     backend_id: str
-    backend_ids: frozenset[str]
+    exact: bool
+    environment_id: str | None
+    environment_epoch: int | None
+
+    def holds(self, later: Identity) -> bool:
+        """Whether a configuration loaded later is still for this deployment."""
+        return (
+            later.business_id == self.business_id
+            and later.backend_id == self.backend_id
+            and (not self.exact or (later.exact and later.environment_id == self.environment_id))
+            and self.environment_epoch in (None, later.environment_epoch)
+        )
+
+
+@dataclass(frozen=True)
+class Config:
+    environments: tuple[Environment, ...]
+    identity: Identity
     surface_hash: str
     lock_version: int
     routes: tuple[DeclaredRoute, ...]
     scope: str
     accepts: Accepts
-    jwks_url: str
-    clock_skew_seconds: int
-    replay_window_seconds: int
     metering: Metering
     route_ids: frozenset[str]
     policy_version: str
     refresh_after_seconds: float
-    # The environments this client was told to serve, or None for every one
-    # the key serves.
-    only: frozenset[EnvironmentSelector] | None = None
+    # The environment this client was told to serve, or None for every one the
+    # key serves.
+    selector: EnvironmentSelector | None = None
+    # Whether the platform looked the selector's name up, for a client that also
+    # names its backend.
+    resolved: bool = False
 
     def serves(self, label: Environment) -> bool:
-        """Whether the client's own ``environments`` setting admits this environment."""
-        if self.only is None:
+        """Whether this client is for this environment."""
+        if self.identity.exact and label.id != self.identity.environment_id:
+            return False
+        if self.selector is None:
             return True
-        return any(selector.admits(label.id, label.slug) for selector in self.only)
+        if self.resolved:
+            # The identity above is the environment the platform answered. Its
+            # name is not compared again: the platform knows names the label
+            # does not carry, such as a pull request's.
+            return self.selector.selects_kind_of(label.id)
+        # A name that fits two environments selects neither.
+        fitting = [
+            item
+            for item in self.environments
+            if self.selector.selects(item.id, item.slug, item.name)
+        ]
+        return len(fitting) <= 1 and self.selector.selects(label.id, label.slug, label.name)
 
     def environment(self, environment_id: str | None) -> Environment | None:
         for label in self.environments:
@@ -215,17 +253,36 @@ def _parse_accepts(environment: dict[str, Any]) -> Accepts:
     return Accepts(production=raw.get(_ACCEPTS_PRODUCTION) is True, non_production=frozenset(ids))
 
 
-def _bounded_seconds(value: Any, limit: int) -> int:
-    """Read a verification window, which may be shorter than the default but not longer.
+def _parse_identity(
+    business_id: str, backend_id: str, environment: dict[str, Any], *, targeted: bool
+) -> Identity:
+    """Read which deployment the configuration is for.
 
-    Request ids are remembered for the default windows.
+    The environment is exact when the client asked for one, when the platform
+    states its epoch, and when the key's own scope is one environment.
     """
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= limit:
-        return limit
-    return int(value)
+    epoch = environment.get("epoch")
+    if epoch is not None and (isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 1):
+        raise _invalid("bootstrap response has a malformed environment epoch")
+    scope = str(environment.get("scope") or "")
+    exact, environment_id = False, None
+    if targeted or epoch is not None or scope.startswith(_SCOPE_ENVIRONMENT):
+        exact, environment_id = True, environment["id"]
+    elif scope == EnvironmentKind.PRODUCTION.value:
+        exact = True
+    if not (environment_id is None or (isinstance(environment_id, str) and environment_id)):
+        raise _invalid("bootstrap response has a malformed environment id")
+    return Identity(
+        business_id=business_id,
+        backend_id=backend_id,
+        exact=exact,
+        environment_id=environment_id,
+        environment_epoch=epoch,
+    )
 
 
-def parse_config(body: Any) -> Config:
+def parse_config(body: Any, *, targeted: bool = False) -> Config:
+    """Read the platform's configuration. ``targeted`` says the client asked for one deployment."""
     if not isinstance(body, dict):
         raise _invalid("bootstrap response is not a JSON object")
     try:
@@ -252,7 +309,6 @@ def parse_config(body: Any) -> Config:
             raise _invalid("bootstrap response must include the route-surface lock")
         environments = _parse_environments(body.get("environments"))
         environment = body.get("environment") or {}
-        verification = body["verification"]
         metering = body.get("metering") or {}
         post_stream = metering.get("postStreamRouteIds")
         refresh_after = body.get("refreshAfterSeconds")
@@ -264,9 +320,9 @@ def parse_config(body: Any) -> Config:
             refresh_after_seconds = float(refresh_after)
         return Config(
             environments=environments,
-            business_id=str(body["business"]["id"]),
-            backend_id=backend_id,
-            backend_ids=frozenset(backend_ids),
+            identity=_parse_identity(
+                str(body["business"]["id"]), backend_id, environment, targeted=targeted
+            ),
             surface_hash=lock["surfaceHash"],
             lock_version=version,
             routes=tuple(
@@ -280,13 +336,6 @@ def parse_config(body: Any) -> Config:
             ),
             scope=str(environment.get("scope") or ""),
             accepts=_parse_accepts(environment),
-            jwks_url=str(verification["jwksUrl"]),
-            clock_skew_seconds=_bounded_seconds(
-                verification.get("clockSkewSeconds"), _wire.CLOCK_SKEW_SECONDS
-            ),
-            replay_window_seconds=_bounded_seconds(
-                verification.get("replayWindowSeconds"), _wire.REPLAY_WINDOW_SECONDS
-            ),
             metering=Metering(
                 enabled=metering.get("enabled") is True,
                 endpoint=str(metering.get("endpoint") or ""),
@@ -301,45 +350,8 @@ def parse_config(body: Any) -> Config:
         )
     except FartherShoreError:
         raise
-    except (KeyError, TypeError, ValueError, AttributeError) as error:
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
         raise _invalid(f"bootstrap response is malformed: {error!r}") from None
-
-
-class Flight(Generic[T]):
-    """Shares one in-progress call between concurrent callers."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._current: _Call[T] | None = None
-
-    def do(self, fn: Callable[[], T]) -> T:
-        with self._lock:
-            call = self._current
-            owner = call is None
-            if call is None:
-                call = self._current = _Call()
-        if not owner:
-            call.done.wait()
-            if call.error is not None:
-                raise call.error
-            return call.value  # type: ignore[return-value]
-        try:
-            call.value = fn()
-            return call.value
-        except BaseException as error:
-            call.error = error
-            raise
-        finally:
-            with self._lock:
-                self._current = None
-            call.done.set()
-
-
-class _Call(Generic[T]):
-    def __init__(self) -> None:
-        self.done = threading.Event()
-        self.value: T | None = None
-        self.error: BaseException | None = None
 
 
 def error_body(response: HTTPResponse) -> tuple[str, str]:
@@ -348,7 +360,7 @@ def error_body(response: HTTPResponse) -> tuple[str, str]:
         body = _wire.loads_strict(response.body)
         error = body["error"]
         code, message = error.get("code"), error.get("message")
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return "", ""
     platform_code = ""
     if isinstance(code, str):
@@ -357,6 +369,14 @@ def error_body(response: HTTPResponse) -> tuple[str, str]:
     if isinstance(message, str):
         platform_message = message.strip()
     return platform_code, platform_message
+
+
+@dataclass(frozen=True)
+class _Failure:
+    error: FartherShoreError
+    # Whether the platform decided it, by rejecting the key or answering for
+    # another deployment. Nothing is served after that until a load succeeds.
+    decided: bool = False
 
 
 class BootstrapClient:
@@ -368,51 +388,154 @@ class BootstrapClient:
         request_body: bytes,
         transport: HTTPClient,
         now: Callable[[], float],
-        environments: Any = None,
+        selector: EnvironmentSelector | None = None,
+        targeted: bool = False,
     ) -> None:
-        self._only = narrowing(environments)
+        self._selector = selector
+        self._targeted = targeted
         self._secret_key = secret_key
         self._endpoint = endpoint
         self._request_body = request_body
         self._transport = transport
         self._now = now
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._cached: Config | None = None
         self._fetched_at = 0.0
-        self._failure: tuple[float, FartherShoreError, bool] | None = None
-        self._flight: Flight[Config] = Flight()
+        self._failure: _Failure | None = None
+        self._failed_at = 0.0
+        # When a due refresh may be tried again.
+        self._resume_at = 0.0
+        self._flight: Flight[Config | _Failure] = Flight(
+            self._fetch, keep=self._keep, limit=LOAD_DEADLINE
+        )
+        renew_after_fork(self)
+
+    def renew(self) -> None:
+        """Replace the lock in a forked process."""
+        self._lock = threading.RLock()
 
     def get(self, *, blocking: bool = True) -> Config:
-        with self._lock:
-            cached = self._cached
-            if cached is not None and self._now() - self._fetched_at < cached.refresh_after_seconds:
-                return cached
+        """Return the configuration, loading or refreshing it when it is due.
+
+        Raises:
+            FartherShoreError: There is no configuration to use.
+            WouldBlock: A load is needed and ``blocking`` is false.
+        """
+        settled = self._settled()
+        if settled is not None:
+            return settled
         if not blocking:
             raise WouldBlock
-        return self.refresh()
+        return self._load(self._patience(), unless=self._settled)
 
-    def refresh(self) -> Config:
-        """Force one fetch, shared by concurrent callers.
+    def refresh(self, needed: bool = True) -> Config:
+        """Load the configuration, whether or not a refresh is due.
 
-        For a few seconds after a failed fetch, the failure is answered again
-        without calling the platform.
+        ``needed`` is false when the request that asks can be served without
+        the new one, and so must not wait long for it.
         """
+        wait = LOAD_DEADLINE
+        if not needed:
+            wait = self._patience()
+        return self._load(wait, unless=self._standing)
+
+    def _patience(self) -> float:
+        """How long a request waits that can go on with the cached configuration, if any."""
+        if self._usable() is None:
+            return LOAD_DEADLINE
+        return REFRESH_DEADLINE
+
+    def _load(self, wait: float, *, unless: Callable[[], Config | None]) -> Config:
+        try:
+            outcome = self._flight.do(wait, unless=unless)
+        except (TimeoutError, RuntimeError) as error:
+            outcome = self._failed(_Failure(_invalid(f"bootstrap request failed: {error}")))
+        if isinstance(outcome, Config):
+            return outcome
+        return self._despite(outcome)
+
+    def _settled(self) -> Config | None:
+        """Return the configuration to use without calling the platform, if there is one."""
+        with self._lock:
+            usable = self._usable()
+            if usable is not None:
+                now = self._now()
+                fresh = now - self._fetched_at < usable.refresh_after_seconds
+                if fresh or now < self._resume_at:
+                    return usable
+            return self._standing()
+
+    def _standing(self) -> Config | None:
+        """Raise a recent failure again when nothing can stand in for it."""
         with self._lock:
             failure = self._failure
-        if failure is not None and self._now() - failure[0] < FAILURE_BACKOFF:
-            return self._after_failure(failure[1], fallback=failure[2])
-        return self._flight.do(self._fetch)
+            if (
+                failure is not None
+                and self._now() - self._failed_at < FAILURE_PAUSE
+                and self._usable() is None
+            ):
+                return self._despite(failure)
+        return None
 
-    def _failed(self, error: FartherShoreError, *, fallback: bool) -> Config:
+    def _usable(self) -> Config | None:
+        """Return the cached configuration, if requests may be served with it."""
         with self._lock:
-            self._failure = (self._now(), error, fallback)
-        return self._after_failure(error, fallback=fallback)
+            cached = self._cached
+            if cached is None or (self._failure is not None and self._failure.decided):
+                return None
+            if self._now() - self._fetched_at < cached.refresh_after_seconds + BOOTSTRAP_MAX_STALE:
+                return cached
+        return None
 
-    def _after_failure(self, error: FartherShoreError, *, fallback: bool) -> Config:
-        """Serve the cached configuration while it may be, otherwise raise."""
-        if fallback and self._has_cache():
-            return self._cached_unless_hard_stale(error.message)
-        raise error
+    def _failed(self, failure: _Failure) -> _Failure:
+        with self._lock:
+            standing = self._failure
+            if standing is not None and standing.decided and not failure.decided:
+                # An outage does not undo what the platform decided before it.
+                failure = standing
+            now, cached = self._now(), self._cached
+            self._failure, self._failed_at = failure, now
+            if cached is not None and now - self._fetched_at >= cached.refresh_after_seconds:
+                self._resume_at = now + REFRESH_PAUSE
+            return failure
+
+    def _keep(self, outcome: Config | _Failure) -> Config | _Failure:
+        """Record what a load brought."""
+        if isinstance(outcome, _Failure):
+            return self._failed(outcome)
+        with self._lock:
+            pinned = self._cached
+            if pinned is None or pinned.identity.holds(outcome.identity):
+                if pinned is not None:
+                    outcome = replace(outcome, identity=pinned.identity)
+                self._cached, self._fetched_at, self._failure = outcome, self._now(), None
+                self._resume_at = 0.0
+                return outcome
+        # A process is one deployment for its whole life. The configuration that
+        # is not for it is never stored.
+        return self._failed(
+            _Failure(
+                FartherShoreError(
+                    ErrorCode.ENVIRONMENT_MISMATCH,
+                    "the platform's configuration is now for another business, backend or "
+                    "environment than this process started with; restart it to serve that one",
+                ),
+                decided=True,
+            )
+        )
+
+    def _despite(self, failure: _Failure) -> Config:
+        """Return the cached configuration while it is usable, otherwise raise."""
+        usable = self._usable()
+        if usable is not None:
+            return usable
+        if failure.decided or self.peek() is None:
+            raise failure.error
+        raise FartherShoreError(
+            ErrorCode.JWKS_UNAVAILABLE,
+            "bootstrap refresh failed with stale cached authorization metadata: "
+            f"{failure.error.message}",
+        )
 
     def peek(self) -> Config | None:
         """Return the configuration if it has been loaded, without loading it."""
@@ -425,20 +548,7 @@ class BootstrapClient:
                 return None
             return max(0.0, self._now() - self._fetched_at)
 
-    def _cached_unless_hard_stale(self, reason: str) -> Config:
-        with self._lock:
-            if self._cached is not None and self._now() - self._fetched_at < BOOTSTRAP_MAX_STALE:
-                return self._cached
-        raise FartherShoreError(
-            ErrorCode.JWKS_UNAVAILABLE,
-            f"bootstrap refresh failed with stale cached authorization metadata: {reason}",
-        )
-
-    def _has_cache(self) -> bool:
-        with self._lock:
-            return self._cached is not None
-
-    def _fetch(self) -> Config:
+    def _fetch(self) -> Config | _Failure:
         try:
             response = self._transport(
                 HTTPRequest(
@@ -450,187 +560,38 @@ class BootstrapClient:
                         _names.HEADER_ACCEPT: _names.JSON,
                     },
                     body=self._request_body,
-                    timeout=BOOTSTRAP_TIMEOUT,
+                    timeout=LOAD_DEADLINE,
                 )
             )
         except Exception as error:
-            return self._failed(
-                FartherShoreError(ErrorCode.JWKS_UNAVAILABLE, f"bootstrap request failed: {error}"),
-                fallback=True,
-            )
+            return _Failure(_invalid(f"bootstrap request failed: {error}"))
 
         if not 200 <= response.status <= 299:
-            platform_code, message = error_body(response)
-            code, detail = ErrorCode.JWKS_UNAVAILABLE, "no error body"
-            if platform_code in KNOWN_RUNTIME_CODES:
-                code, detail = ErrorCode(platform_code), message or platform_code
-            elif platform_code:
-                detail = f"{message or 'request failed'} (platform code: {platform_code})"
-            elif message:
-                detail = message
-            if response.status in (401, 403):
-                return self._failed(
-                    FartherShoreError(
-                        ErrorCode.INVALID_TOKEN,
-                        f"{SECRET_KEY_ENV} was rejected by the platform "
-                        f"(HTTP {response.status}): {detail}",
-                    ),
-                    fallback=False,
-                )
-            return self._failed(
-                FartherShoreError(
-                    code,
-                    f"bootstrap returned HTTP {response.status}: {detail}",
-                ),
-                fallback=True,
-            )
+            return _refused(response)
         try:
             body = _wire.loads_strict(response.body)
-        except ValueError as error:
-            raise _invalid(f"bootstrap response is not valid JSON: {error}") from None
-        config = replace(parse_config(body), only=self._only)
-        with self._lock:
-            self._cached, self._fetched_at, self._failure = config, self._now(), None
-        return config
-
-
-class JWKSClient:
-    """The gateway's public keys.
-
-    A warm cache is used for five minutes. After that it is refreshed; if the
-    refresh fails, the cached keys keep working until they are fifteen minutes
-    old, and then every request is refused rather than trusting keys that may
-    have been revoked.
-    """
-
-    def __init__(self, *, url: str, transport: HTTPClient, now: Callable[[], float]) -> None:
-        self._url = url
-        self._transport = transport
-        self._now = now
-        self._lock = threading.Lock()
-        self._keys: dict[str, Ed25519PublicKey] = {}
-        self._fetched_at = 0.0
-        self._fetched = False
-        self._negative: OrderedDict[str, float] = OrderedDict()
-        self._failed_at: float | None = None
-        self._failure = ""
-        self._unknown_lookup_at: float | None = None
-        self._flight: Flight[bool] = Flight()
-
-    def get_key(self, kid: str, *, blocking: bool = True) -> Ed25519PublicKey:
-        with self._lock:
-            cached = self._keys.get(kid)
-            if cached is not None and self._fetched and self._age() < JWKS_CACHE_TTL:
-                return cached
-            missed_at = self._negative.get(kid)
-            if missed_at is not None and self._now() - missed_at < JWKS_NEGATIVE_CACHE:
-                if cached is None:
-                    raise self._unknown(kid)
-                if self._age() >= JWKS_HARD_STALE:
-                    raise self._hard_stale("cannot be refreshed")
-                return cached
-            fresh = self._fetched and self._age() < JWKS_CACHE_TTL
-            looked_up = self._unknown_lookup_at
-            if (
-                fresh
-                and looked_up is not None
-                and self._now() - looked_up < JWKS_UNKNOWN_KEY_INTERVAL
-            ):
-                # Not looked up, so not remembered as missing: the next lookup
-                # this id is due finds a key published in the meantime.
-                raise self._unknown(kid)
-            if fresh and blocking:
-                self._unknown_lookup_at = self._now()
-        if not blocking:
-            raise WouldBlock
-        read = self._flight.do(self._fetch)
-        with self._lock:
-            key = self._keys.get(kid)
-            if key is not None:
-                self._negative.pop(kid, None)
-                return key
-            if read:
-                # Only a key set that was really read says the id is missing.
-                self._remember_unknown(kid)
-            raise self._unknown(kid)
-
-    def _remember_unknown(self, kid: str) -> None:
-        if kid not in self._negative:
-            while len(self._negative) >= JWKS_MAX_NEGATIVE:
-                self._negative.popitem(last=False)
-        self._negative[kid] = self._now()
-
-    def _age(self) -> float:
-        return self._now() - self._fetched_at
-
-    @staticmethod
-    def _unknown(kid: str) -> FartherShoreError:
-        return FartherShoreError(
-            ErrorCode.UNKNOWN_KEY_ID, f"signing key {kid!r} is not present in the key set"
-        )
-
-    def _hard_stale(self, reason: str) -> FartherShoreError:
-        return FartherShoreError(
-            ErrorCode.JWKS_UNAVAILABLE,
-            f"the gateway's key set is {int(self._age())}s old, past the "
-            f"{int(JWKS_HARD_STALE)}s limit, and {reason}",
-        )
-
-    def _fetch(self) -> bool:
-        with self._lock:
-            failed_at = self._failed_at
-            recent = failed_at is not None and self._now() - failed_at < FAILURE_BACKOFF
-        if recent:
-            self._serve_stale_or_raise(self._failure)
-            return False
+        except (ValueError, RecursionError) as error:
+            return _Failure(_invalid(f"bootstrap response is not valid JSON: {error}"))
         try:
-            keys = self._download()
-        except Exception as error:
-            with self._lock:
-                self._failed_at, self._failure = self._now(), str(error)
-            self._serve_stale_or_raise(str(error))
-            return False
-        with self._lock:
-            self._keys, self._fetched_at, self._fetched = keys, self._now(), True
-            self._failed_at = None
-            for kid in keys:
-                self._negative.pop(kid, None)
-        return True
+            parsed = parse_config(body, targeted=self._targeted)
+        except FartherShoreError as error:
+            return _Failure(error)
+        return replace(parsed, selector=self._selector, resolved=self._targeted)
 
-    def _serve_stale_or_raise(self, reason: str) -> None:
-        """Keep serving cached keys while they may be trusted, otherwise raise."""
-        with self._lock:
-            if not self._fetched:
-                raise FartherShoreError(
-                    ErrorCode.JWKS_UNAVAILABLE,
-                    f"the gateway's keys are unavailable on a cold cache: {reason}",
-                )
-            if self._age() >= JWKS_HARD_STALE:
-                raise self._hard_stale(f"the refresh failed: {reason}")
 
-    def _download(self) -> dict[str, Ed25519PublicKey]:
-        response = self._transport(
-            HTTPRequest(
-                method=_names.METHOD_GET,
-                url=self._url,
-                headers={_names.HEADER_ACCEPT: _names.JSON},
-                timeout=JWKS_TIMEOUT,
-            )
+def _refused(response: HTTPResponse) -> _Failure:
+    platform_code, message = error_body(response)
+    code, detail = ErrorCode.JWKS_UNAVAILABLE, "no error body"
+    if platform_code in KNOWN_RUNTIME_CODES:
+        code, detail = ErrorCode(platform_code), message or platform_code
+    elif platform_code:
+        detail = f"{message or 'request failed'} (platform code: {platform_code})"
+    elif message:
+        detail = message
+    if response.status in (401, 403):
+        rejected = FartherShoreError(
+            ErrorCode.INVALID_TOKEN,
+            f"{SECRET_KEY_ENV} was rejected by the platform (HTTP {response.status}): {detail}",
         )
-        if not 200 <= response.status <= 299:
-            raise OSError(f"key endpoint returned HTTP {response.status}")
-        document = _wire.loads_strict(response.body)
-        if not isinstance(document, dict) or not isinstance(document.get("keys"), list):
-            raise ValueError("key endpoint returned a malformed key set")
-        keys: dict[str, Ed25519PublicKey] = {}
-        for jwk in document["keys"]:
-            if not isinstance(jwk, dict):
-                continue
-            kid = jwk.get("kid")
-            if not isinstance(kid, str) or not kid:
-                continue
-            try:
-                keys[kid] = _wire.public_key_from_jwk(jwk)
-            except ValueError:
-                continue
-        return keys
+        return _Failure(rejected, decided=True)
+    return _Failure(FartherShoreError(code, f"bootstrap returned HTTP {response.status}: {detail}"))

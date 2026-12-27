@@ -27,7 +27,7 @@ Starlette apps use the same middleware with
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Annotated
 
 from fastapi import Depends
@@ -46,7 +46,7 @@ __all__ = [
 ]
 
 
-def requires(permission: str) -> Callable[[HTTPConnection], CallerContext]:
+def requires(permission: str) -> Callable[[HTTPConnection], Awaitable[CallerContext]]:
     """Return a dependency that requires a caller holding ``permission``.
 
     The dependency resolves to the verified request, as a
@@ -55,17 +55,18 @@ def requires(permission: str) -> Callable[[HTTPConnection], CallerContext]:
     permission with 403 ``permission_denied``.
     """
 
-    def dependency(connection: HTTPConnection) -> CallerContext:
+    # A coroutine, so FastAPI runs it on the event loop and not on a worker thread.
+    async def dependency(connection: HTTPConnection) -> CallerContext:
         return require_principal(get_context(connection), permission=permission)
 
     return dependency
 
 
-def _caller(connection: HTTPConnection) -> CallerContext:
+async def _caller(connection: HTTPConnection) -> CallerContext:
     return require_principal(get_context(connection))
 
 
-def _verified(connection: HTTPConnection) -> Context:
+async def _verified(connection: HTTPConnection) -> Context:
     context = get_context(connection)
     if context is None:
         return require_principal(context)

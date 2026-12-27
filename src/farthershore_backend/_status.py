@@ -28,7 +28,7 @@ class HealthReport:
 class ReplayProtection:
     """How far one-time-use enforcement of a signed request reaches.
 
-    A signed request is only valid for about five minutes, in every
+    A signed request is only valid for about a minute, in every
     deployment. Inside that window the replay store refuses a second copy.
 
     Attributes:

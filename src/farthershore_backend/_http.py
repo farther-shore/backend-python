@@ -9,11 +9,15 @@ from __future__ import annotations
 
 import http.client
 import os
+import socket
 import ssl
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
+
+from ._fork import renew_after_fork
 
 MAX_RESPONSE_BYTES = 1 << 20
 
@@ -27,6 +31,12 @@ class HTTPRequest:
     headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     body: bytes | None = field(default=None, repr=False)
     timeout: float = 10.0
+    """The seconds for connecting, sending and reading the body, together.
+
+    The default client does not count name lookup, and a host with several
+    addresses gets this long to connect to each. No request waits for that: it
+    stops waiting for a load by itself.
+    """
 
 
 @dataclass(frozen=True)
@@ -53,6 +63,32 @@ _CLOSED_BY_SERVER = (
 )
 
 
+def _remaining(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("timed out")
+    return left
+
+
+def _read(response: http.client.HTTPResponse, sock: socket.socket, deadline: float) -> bytes:
+    """Read a body, and stop once it passes the size limit or the deadline.
+
+    A socket's timeout covers one read, so a server that sends a byte now and
+    then would never reach it.
+    """
+    body = bytearray()
+    while not response.isclosed() and len(body) <= MAX_RESPONSE_BYTES:
+        sock.settimeout(_remaining(deadline))
+        chunk = response.read1(MAX_RESPONSE_BYTES + 1 - len(body))
+        if not chunk:
+            # Older Pythons leave a response open once its last byte is read,
+            # and its connection then refuses the next request.
+            response.close()
+            break
+        body += chunk
+    return bytes(body)
+
+
 class PooledTransport:
     """The default HTTP client: the standard library's, with keep-alive."""
 
@@ -62,6 +98,11 @@ class PooledTransport:
         self._idle: dict[tuple[str, str, int], list[http.client.HTTPConnection]] = {}
         self._tls: ssl.SSLContext | None = None
         self._pid = os.getpid()
+        renew_after_fork(self)
+
+    def renew(self) -> None:
+        """Replace the lock in a forked process."""
+        self._lock = threading.Lock()
 
     def __call__(self, request: HTTPRequest) -> HTTPResponse:
         parts = urlsplit(request.url)
@@ -72,15 +113,19 @@ class PooledTransport:
         target = parts.path or "/"
         if parts.query:
             target += f"?{parts.query}"
+        deadline = time.monotonic() + request.timeout
         retried = False
         while True:
-            connection, reused = self._acquire(key, request.timeout, fresh=retried)
+            connection, reused = self._acquire(key, _remaining(deadline), fresh=retried)
             try:
                 connection.request(
                     request.method, target, body=request.body, headers=dict(request.headers)
                 )
+                # Kept because the connection lets go of it with the last response.
+                sock = connection.sock
+                sock.settimeout(_remaining(deadline))
                 response = connection.getresponse()
-                body = response.read(MAX_RESPONSE_BYTES + 1)
+                body = _read(response, sock, deadline)
             except _CLOSED_BY_SERVER:
                 connection.close()
                 # An idle connection may have been closed by the server: a

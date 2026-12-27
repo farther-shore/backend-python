@@ -386,11 +386,6 @@ class Reporter:
                     "this request already reported on the response headers; report all of a "
                     "request's usage before the response starts"
                 )
-            if not measurements:
-                raise ReportError(
-                    "usage units alone cannot be delivered after the response starts; report "
-                    "them before the response starts, or together with a measurement"
-                )
             if self._phase == "post_stream_pending":
                 if self._pending_measurements and any(
                     _dims_of(self._pending_measurements[0]) != _dims_of(m) for m in measurements

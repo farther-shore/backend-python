@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import contextlib
 import json
+import logging
 import time
 from typing import Any
 
@@ -11,104 +12,185 @@ import pytest
 from conftest import Clock, Platform
 from farthershore_backend import (
     Client,
+    ConfigurationError,
     ErrorCode,
     FartherShoreError,
     HTTPResponse,
+    SignatureRefusalReason,
+    WebhookClaim,
+    WebhookClaimState,
+    WebhookDelivery,
     WebhookEvent,
     WebhookEventType,
+    WebhookRejection,
     WebhookVerificationError,
+    WebhookVerificationReason,
     verify_webhook,
 )
-from farthershore_backend._webhook_signing import secret_key_bytes, sign_webhook
+from farthershore_backend.testing import FakePlatform
 
-SECRET = "fswh_" + base64.b64encode(b"k" * 32).decode()
-NOW = 1_800_000_000
-
-
-def signed(body: bytes = b'{"a":1}', **changes: Any) -> dict[str, str]:
-    options = {"secrets": [SECRET], "delivery_id": "msg_1", "timestamp": NOW, "body": body}
-    return sign_webhook(**{**options, **changes})
+OTHER_KEY = "0" * 64
 
 
-def reason(body: bytes, headers: dict[str, str], secrets: list[str], **options: Any) -> str:
-    with pytest.raises(WebhookVerificationError) as caught:
-        verify_webhook(body, headers, secrets, now=NOW, **options)
-    return caught.value.reason
-
-
-def test_signature_matches_the_standard_webhooks_reference_vector() -> None:
-    secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
-    headers = sign_webhook(
-        secrets=[secret],
-        delivery_id="msg_p5jXN8AQM9LWM0D4loKWxJek",
-        timestamp=1614265330,
-        body=b'{"test": 2432232314}',
+def signed(platform: FakePlatform, body: bytes, clock: Clock, **changes: Any) -> dict[str, str]:
+    """Sign any body, stating what the body states or what ``changes`` say."""
+    envelope: dict[str, Any] = {}
+    with contextlib.suppress(ValueError):
+        envelope = json.loads(body)
+    return platform._sign_delivery(
+        body,
+        **{
+            "delivery_id": "msg_1",
+            "event_type": str(envelope.get("type")),
+            "business_id": str(envelope.get("businessId")),
+            "environment_id": envelope.get("environmentId") or "",
+            "timestamp": int(clock.now),
+            **changes,
+        },
     )
-    assert headers["webhook-signature"] == "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
 
 
-def test_verify_returns_the_delivery() -> None:
-    delivery = verify_webhook(b'{"a":1}', signed(), [SECRET], now=NOW)
-    assert delivery.id == "msg_1"
-    assert delivery.signed_at.timestamp() == NOW
-    assert verify_webhook('{"a":1}', signed(), [SECRET], now=NOW + 300).id == "msg_1"
-    upper = {name.upper(): value for name, value in signed().items()}
-    assert verify_webhook(b'{"a":1}', upper, [SECRET], now=NOW).id == "msg_1"
+BODY = b'{"businessId":"biz_test","environmentId":null,"type":"webhook.test"}'
 
 
-def test_verify_refusals() -> None:
-    body, headers = b'{"a":1}', signed()
+def reason(
+    platform: FakePlatform, clock: Clock, headers: dict[str, str], body: bytes = BODY
+) -> tuple[str, str | None]:
+    with pytest.raises(WebhookVerificationError) as caught:
+        verify_webhook(
+            body,
+            headers,
+            platform.secret_key,
+            now=clock.now,
+            trusted_roots=platform.trusted_roots,
+        )
+    return caught.value.reason.value, caught.value.detail
+
+
+def test_verify_returns_the_delivery(platform: Platform, clock: Clock) -> None:
+    headers = signed(platform, BODY, clock)
+
+    def verify(body: Any, given: dict[str, str], now: float) -> WebhookDelivery:
+        return verify_webhook(
+            body, given, platform.secret_key, now=now, trusted_roots=platform.trusted_roots
+        )
+
+    delivery = verify(BODY, headers, clock.now)
+    assert (delivery.id, delivery.business_id, delivery.environment_id, delivery.type) == (
+        "msg_1",
+        "biz_test",
+        None,
+        "webhook.test",
+    )
+    assert delivery.signed_at.timestamp() == clock.now
+    assert verify(BODY.decode(), headers, clock.now + 65) == delivery
+    upper = {name.upper(): value for name, value in headers.items()}
+    assert verify(bytearray(BODY), upper, clock.now) == delivery
+    preview = BODY.replace(b"null", b'"env_1"')
+    assert verify(preview, signed(platform, preview, clock), clock.now).environment_id == "env_1"
+
+
+def test_verify_trusts_only_the_pinned_roots_unless_told(platform: Platform, clock: Clock) -> None:
+    with pytest.raises(WebhookVerificationError) as caught:
+        verify_webhook(BODY, signed(platform, BODY, clock), platform.secret_key, now=clock.now)
+    assert caught.value.detail == SignatureRefusalReason.UNKNOWN_PLATFORM_ROOT
+
+
+@pytest.mark.parametrize("secret_key", ["", "sk_live_x", None, ["fsrt_test_x"]])
+def test_verify_needs_a_backend_secret_key(secret_key: Any) -> None:
+    with pytest.raises(ConfigurationError):
+        verify_webhook(BODY, {}, secret_key)
+
+
+def test_verify_refusals(platform: Platform, clock: Clock) -> None:
+    headers = signed(platform, BODY, clock)
     for name in headers:
         without = {key: value for key, value in headers.items() if key != name}
-        assert reason(body, without, [SECRET]) == "missing_headers"
-    assert reason(body, {**headers, "webhook-timestamp": "soon"}, [SECRET]) == "invalid_timestamp"
-    assert reason(body, {**headers, "webhook-timestamp": "1" * 13}, [SECRET]) == "invalid_timestamp"
-    assert reason(b'{"a":2}', headers, [SECRET]) == "no_matching_signature"
-    assert reason(body, {**headers, "webhook-id": "msg_2"}, [SECRET]) == "no_matching_signature"
-    assert reason(body, headers, ["fswh_" + base64.b64encode(b"x" * 32).decode()]) == (
-        "no_matching_signature"
+        assert reason(platform, clock, without) == ("missing_headers", None)
+        assert reason(platform, clock, {**headers, name: ""}) == ("missing_headers", None)
+
+    def changed(**changes: str) -> tuple[str, str | None]:
+        named = {"x-fs-" + key.replace("_", "-"): value for key, value in changes.items()}
+        return reason(platform, clock, {**headers, **named})
+
+    for timestamp in ("soon", "1" * 13, "+5", " 5", "05", "5\n", "1_0", "٣", "-1"):
+        assert changed(webhook_timestamp=timestamp) == ("invalid_timestamp", None)
+    for key_ids in ("junk", "A" * 64, f"{'1' * 64},{'0' * 64}", platform.key_id + "\n"):
+        assert changed(key_ids=key_ids) == ("missing_headers", "key_ids")
+    bad = ("no_matching_signature", "bad_signature")
+    assert changed(webhook_id="msg_2") == bad
+    assert changed(webhook_id="msg\n1") == bad
+    assert changed(webhook_signature="v1,abc") == bad
+    assert changed(webhook_timestamp=str(int(clock.now) + 1)) == bad
+    assert changed(key_ids=",".join(sorted((platform.key_id, OTHER_KEY)))) == bad
+    assert changed(certificate="junk") == ("no_matching_signature", "certificate_invalid")
+    request = platform.request(clock=clock).headers["x-fs-certificate"]
+    assert changed(certificate=request) == ("no_matching_signature", "certificate_invalid")
+    old = signed(platform, BODY, clock, timestamp=int(clock.now) - 7 * 86_400)["x-fs-certificate"]
+    assert changed(certificate=old) == ("no_matching_signature", "certificate_expired")
+
+
+def test_verify_covers_the_body(platform: Platform, clock: Clock) -> None:
+    headers = signed(platform, BODY, clock)
+    bad = ("no_matching_signature", "bad_signature")
+    for name in (b"biz_test", b"webhook.test"):
+        assert reason(platform, clock, headers, BODY.replace(name, b"other")) == bad
+    assert reason(platform, clock, headers, BODY.replace(b"null", b'"env_1"')) == bad
+    # A body that states the same facts but is not the same body.
+    for body in (BODY + b" ", BODY.replace(b"{", b'{"id":"x",', 1)):
+        assert reason(platform, clock, headers, body) == bad
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"{nope",
+        b"[]",
+        b"null",
+        b"\xff\xfe",
+        b"[" * 100_000,
+        b'{"environmentId":null,"type":"t"}',
+        b'{"businessId":7,"environmentId":null,"type":"t"}',
+        b'{"businessId":"b","environmentId":7,"type":"t"}',
+        b'{"businessId":"b","environmentId":null,"type":null}',
+    ],
+    ids=lambda body: repr(body[:30]),
+)
+def test_a_body_that_is_not_an_event_is_not_authentic(
+    platform: Platform, clock: Clock, body: bytes
+) -> None:
+    headers = signed(platform, BODY, clock)
+    assert reason(platform, clock, headers, body) == ("no_matching_signature", "malformed_body")
+
+
+def test_a_delivery_for_another_secret_key_is_refused(platform: Platform, clock: Clock) -> None:
+    headers = signed(platform, BODY, clock, key_ids=[OTHER_KEY])
+    assert reason(platform, clock, headers) == ("no_matching_signature", "key_not_authorized")
+    both = signed(platform, BODY, clock, key_ids=[OTHER_KEY, platform.key_id])
+    verify_webhook(
+        BODY, both, platform.secret_key, now=clock.now, trusted_roots=platform.trusted_roots
     )
-    assert reason(body, headers, []) == "no_matching_signature"
-    assert reason(body, {**headers, "webhook-signature": "v2,abc"}, [SECRET]) == (
-        "no_matching_signature"
-    )
 
 
-def test_timestamp_tolerance_covers_past_and_future() -> None:
-    body = b'{"a":1}'
-    for offset in (-301, 301):
-        headers = signed(timestamp=NOW + offset)
-        assert reason(body, headers, [SECRET]) == "timestamp_out_of_tolerance"
-    verify_webhook(body, signed(timestamp=NOW - 300), [SECRET], now=NOW)
-    assert reason(body, signed(timestamp=NOW - 20), [SECRET], tolerance_seconds=10) == (
-        "timestamp_out_of_tolerance"
-    )
-
-
-def test_either_secret_verifies_during_a_rotation() -> None:
-    previous = "fswh_" + base64.b64encode(b"p" * 32).decode()
-    body = b'{"a":1}'
-    dual = signed(secrets=[SECRET, previous])
-    assert dual["webhook-signature"].count("v1,") == 2
-    verify_webhook(body, dual, [SECRET], now=NOW)
-    verify_webhook(body, dual, [previous], now=NOW)
-    verify_webhook(body, signed(secrets=[previous]), [SECRET, previous], now=NOW)
-
-
-def test_an_empty_secret_never_signs_or_verifies() -> None:
-    for empty in ("", "fswh_", "whsec_", "fswh_!!!"):
-        with pytest.raises(ValueError):
-            secret_key_bytes(empty)
-    forged = sign_webhook(secrets=["x"], delivery_id="msg_1", timestamp=NOW, body=b"{}")
-    assert reason(b"{}", forged, ["", "fswh_"]) == "no_matching_signature"
-    assert secret_key_bytes("plain") == b"plain"
-
-
-def test_explicit_secrets_are_checked_when_the_client_is_created(platform: Platform) -> None:
-    with pytest.raises(ValueError):
-        platform.client(webhook_secrets=[""])
-    with pytest.raises(ValueError):
-        platform.client(webhook_secrets=[])
+def test_timestamp_tolerance_covers_past_and_future(platform: Platform, clock: Clock) -> None:
+    certificate = signed(platform, BODY, clock)["x-fs-certificate"]
+    for offset, code in ((-66, True), (-65, False), (5, False), (6, True)):
+        headers = signed(platform, BODY, clock, timestamp=int(clock.now) + offset)
+        headers["x-fs-certificate"] = certificate
+        if code:
+            assert reason(platform, clock, headers) == (
+                "timestamp_out_of_tolerance",
+                "expired_signature",
+            )
+        else:
+            verify_webhook(
+                BODY,
+                headers,
+                platform.secret_key,
+                now=clock.now,
+                trusted_roots=platform.trusted_roots,
+            )
 
 
 def deliver(client: Client, delivery: Any, **changes: Any) -> tuple[int, dict[str, Any]]:
@@ -134,9 +216,9 @@ def test_a_delivery_reaches_its_handler(platform: Platform) -> None:
     assert event.business_id == "biz_test"
     assert event.environment.is_production
     assert event.signed_at.timestamp() > 0
-    assert platform.count("/v1/runtime/webhook-secrets") == 1
     deliver(client, platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}))
-    assert platform.count("/v1/runtime/webhook-secrets") == 1
+    # Nothing but the configuration is ever read, and only once.
+    assert platform.calls == ["/v1/runtime/bootstrap"]
 
 
 def test_only_post_is_accepted(platform: Platform) -> None:
@@ -202,11 +284,13 @@ def test_unauthentic_deliveries_never_reach_a_handler(platform: Platform) -> Non
     )
     tampered = delivery.body.replace(b"sub_1", b"sub_2")
     assert deliver(client, delivery, body=tampered) == (401, {"error": "no_matching_signature"})
-    stale = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, at=1_000_000_000)
+    stale = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, at=time.time() - 300)
     assert deliver(client, stale) == (401, {"error": "timestamp_out_of_tolerance"})
     assert deliver(client, delivery, headers={}) == (400, {"error": "missing_headers"})
-    other = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, secret=SECRET)
+    other = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, key_ids=[OTHER_KEY])
     assert deliver(client, other) == (401, {"error": "no_matching_signature"})
+    forged = Platform().sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
+    assert deliver(client, forged) == (401, {"error": "no_matching_signature"})
     assert deliver(client, delivery, body=b"x" * (1024 * 1024 + 1)) == (
         413,
         {"error": ErrorCode.PAYLOAD_TOO_LARGE},
@@ -218,12 +302,8 @@ def resign(platform: Platform, delivery: Any, change: Any) -> Any:
     envelope = json.loads(delivery.body)
     change(envelope)
     body = json.dumps(envelope).encode()
-    headers = sign_webhook(
-        secrets=[platform.webhook_secret],
-        delivery_id=delivery.id,
-        timestamp=int(delivery.headers["webhook-timestamp"]),
-        body=body,
-    )
+    clock = Clock(float(delivery.headers["x-fs-webhook-timestamp"]))
+    headers = signed(platform, body, clock, delivery_id=delivery.id)
     return type(delivery)(id=delivery.id, body=body, headers=headers)
 
 
@@ -231,12 +311,12 @@ def resign(platform: Platform, delivery: Any, change: Any) -> Any:
     ("change", "expected"),
     [
         (lambda e: e.update(id="other"), (400, ErrorCode.INVALID_ENVELOPE)),
-        (lambda e: e.pop("type"), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e.pop("type"), (401, WebhookVerificationReason.NO_MATCHING_SIGNATURE)),
         (lambda e: e.update(createdAt="yesterday"), (400, ErrorCode.INVALID_ENVELOPE)),
         (lambda e: e.update(data=[]), (400, ErrorCode.INVALID_ENVELOPE)),
         (lambda e: e["data"].update(subscriptionId=7), (400, ErrorCode.INVALID_ENVELOPE)),
         (lambda e: e.pop("environmentId"), (400, ErrorCode.INVALID_ENVELOPE)),
-        (lambda e: e.update(environmentId=7), (400, ErrorCode.INVALID_ENVELOPE)),
+        (lambda e: e.update(environmentId="env_1"), (400, ErrorCode.INVALID_ENVELOPE)),
         (lambda e: e.pop("environment"), (400, ErrorCode.INVALID_ENVELOPE)),
         (lambda e: e["environment"].update(extra=1), (400, ErrorCode.INVALID_ENVELOPE)),
         (lambda e: e["environment"].update(kind="preview"), (400, ErrorCode.INVALID_ENVELOPE)),
@@ -266,21 +346,6 @@ def test_a_signed_but_malformed_or_foreign_envelope_is_refused(
     assert received == []
 
 
-def test_a_body_that_is_not_json_is_refused(platform: Platform) -> None:
-    client = platform.client()
-    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
-    headers = sign_webhook(
-        secrets=[platform.webhook_secret],
-        delivery_id=delivery.id,
-        timestamp=int(delivery.headers["webhook-timestamp"]),
-        body=b"{nope",
-    )
-    assert deliver(client, delivery, headers=headers, body=b"{nope") == (
-        400,
-        {"error": ErrorCode.INVALID_JSON},
-    )
-
-
 def test_an_event_for_an_environment_the_key_does_not_serve_is_refused(
     platform: Platform,
 ) -> None:
@@ -293,128 +358,24 @@ def test_an_event_for_an_environment_the_key_does_not_serve_is_refused(
     assert deliver(client, delivery) == (401, {"error": ErrorCode.ENVIRONMENT_MISMATCH})
 
 
-def test_a_secret_scoped_to_other_environments_does_not_authorize(platform: Platform) -> None:
-    platform.secrets_body = {
-        "secrets": [
-            {"secret": platform.webhook_secret, "scope": "env:env_1", "environmentIds": ["env_1"]}
-        ]
-    }
-    client = platform.client()
-    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
-    assert deliver(client, delivery) == (401, {"error": ErrorCode.ENVIRONMENT_MISMATCH})
-
-
-def test_a_rotated_secret_is_picked_up_at_most_every_ten_seconds(
-    platform: Platform, clock: Clock
-) -> None:
-    client = platform.client(_now=clock)
-    rotated = "fswh_" + base64.b64encode(b"r" * 32).decode()
-
-    def send(secret: str) -> int:
-        delivery = platform.sign_webhook(
-            WebhookEventType.SUBSCRIPTION_CREATED, {}, secret=secret, at=clock.now
-        )
-        return deliver(client, delivery)[0]
-
-    assert send(platform.webhook_secret) == 200
-    assert send(rotated) == 401
-    assert platform.count("/v1/runtime/webhook-secrets") == 2
-    assert send(rotated) == 401
-    assert platform.count("/v1/runtime/webhook-secrets") == 2
-    previous, platform.webhook_secret = platform.webhook_secret, rotated
-    clock.advance(11)
-    assert send(rotated) == 200
-    assert platform.count("/v1/runtime/webhook-secrets") == 3
-    assert send(previous) == 401
-
-
-def test_a_previous_secret_verifies_until_it_expires(platform: Platform, clock: Clock) -> None:
-    previous = "fswh_" + base64.b64encode(b"p" * 32).decode()
-    platform.secrets_body = {
-        "secrets": [
-            {
-                "secret": platform.webhook_secret,
-                "scope": "all",
-                "environmentIds": [None],
-                "previousSecret": previous,
-                "previousSecretExpiresAt": "2027-01-15T08:01:40.000Z",
-            }
-        ],
-        "refreshAfterSeconds": 60,
-    }
-    client = platform.client(_now=clock)
-
-    def send() -> int:
-        delivery = platform.sign_webhook(
-            WebhookEventType.SUBSCRIPTION_CREATED, {}, secret=previous, at=clock.now
-        )
-        return deliver(client, delivery)[0]
-
-    assert send() == 200
-    clock.advance(200)
-    assert send() == 401
-
-
-def test_secrets_that_cannot_be_read_answer_503(platform: Platform) -> None:
-    client = platform.client()
-    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
-    platform.fail["/v1/runtime/webhook-secrets"] = HTTPResponse(status=403)
-    assert deliver(client, delivery) == (503, {"error": ErrorCode.WEBHOOK_SECRETS_UNAVAILABLE})
-    platform.fail["/v1/runtime/webhook-secrets"] = OSError("down")
-    assert deliver(platform.client(), delivery) == (
-        503,
-        {"error": ErrorCode.WEBHOOK_SECRETS_UNAVAILABLE},
-    )
-    del platform.fail["/v1/runtime/webhook-secrets"]
-    platform.secrets_body = {"secrets": []}
-    status, body = deliver(platform.client(), delivery)
-    assert (status, body["error"]) == (503, ErrorCode.WEBHOOK_SECRET_MISSING)
-    assert "message" in body
-    for entry in (
-        {"secret": platform.webhook_secret, "scope": "everything", "environmentIds": [None]},
-        {"secret": platform.webhook_secret, "scope": "all"},
-        {"secret": platform.webhook_secret, "scope": "all", "environmentIds": [""]},
-        {"scope": "all", "environmentIds": [None]},
-    ):
-        platform.secrets_body = {"secrets": [entry]}
-        fresh = platform.client()
-        assert deliver(fresh, delivery) == (
-            503,
-            {"error": ErrorCode.WEBHOOK_SECRETS_UNAVAILABLE},
-        ), entry
-
-
-def test_explicit_secrets_skip_the_platform_lookup(platform: Platform) -> None:
-    client = platform.client(webhook_secrets=[SECRET])
-    received: list[WebhookEvent] = []
-    client.on(WebhookEventType.SUBSCRIPTION_CREATED)(received.append)
-    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, secret=SECRET)
-    assert deliver(client, delivery)[0] == 200
-    assert "/v1/runtime/webhook-secrets" not in platform.calls
-    assert len(received) == 1
-    assert (
-        deliver(client, platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}))[0] == 401
-    )
-
-
 def test_client_errors_are_typed() -> None:
     error = FartherShoreError(ErrorCode.ROUTE_UNKNOWN, "no", details={"routeId": "r"})
     assert error.to_response() == (403, {"routeId": "r", "error": ErrorCode.ROUTE_UNKNOWN})
     assert str(error) == "route_unknown: no"
 
 
-def test_a_failed_secrets_read_is_not_repeated_for_every_delivery(
+def test_a_configuration_that_cannot_be_read_asks_for_a_retry(
     platform: Platform, clock: Clock
 ) -> None:
     clock.now = time.time()
     client = platform.client(_now=clock)
     delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
-    platform.fail["/v1/runtime/webhook-secrets"] = HTTPResponse(status=503)
+    platform.fail["/v1/runtime/bootstrap"] = HTTPResponse(status=503)
     for _ in range(5):
-        assert deliver(client, delivery)[0] == 503
-    assert platform.count("/v1/runtime/webhook-secrets") == 1
+        assert deliver(client, delivery) == (401, {"error": ErrorCode.JWKS_UNAVAILABLE})
+    assert platform.count("/v1/runtime/bootstrap") == 1
     clock.advance(5.1)
-    del platform.fail["/v1/runtime/webhook-secrets"]
+    del platform.fail["/v1/runtime/bootstrap"]
     assert deliver(client, delivery)[0] == 200
 
 
@@ -423,7 +384,7 @@ def test_a_delivery_that_cannot_be_authentic_costs_no_platform_call(platform: Pl
     stale = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, at=time.time() - 3600)
     assert deliver(client, stale) == (401, {"error": "timestamp_out_of_tolerance"})
     assert deliver(client, stale, headers={}) == (400, {"error": "missing_headers"})
-    assert platform.count("/v1/runtime/webhook-secrets") == 0
+    assert platform.calls == []
 
 
 def test_an_async_handler_runs_when_the_blocking_entry_is_called_inside_a_loop(
@@ -464,7 +425,7 @@ def test_an_unknown_event_observer_that_returns_a_failing_coroutine_is_still_ack
 def test_a_delivery_id_that_is_not_text_is_refused_not_raised(platform: Platform) -> None:
     client = platform.client()
     delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
-    headers = {**delivery.headers, "webhook-id": "msg_\udcff"}
+    headers = {**delivery.headers, "x-fs-webhook-id": "msg_\udcff"}
     assert deliver(client, delivery, headers=headers) == (401, {"error": "no_matching_signature"})
 
 
@@ -477,39 +438,170 @@ def test_a_number_too_large_for_a_float_does_not_raise() -> None:
     assert _field_ok("number", float("inf")) is False
 
 
-def test_deliveries_that_arrive_during_a_secret_refresh_wait_for_it(platform: Platform) -> None:
-    import threading
+REFUSED_BEFORE_A_HANDLER: list[tuple[Any, str, str | None]] = [
+    (lambda d: {"headers": {}}, "missing_headers", None),
+    (lambda d: {"body": b"{}"}, "no_matching_signature", "malformed_body"),
+    (lambda d: {"body": d.body + b" "}, "no_matching_signature", "bad_signature"),
+    (lambda d: {"body": None}, "payload_too_large", "the body exceeds the 1048576-byte limit"),
+]
 
-    from farthershore_backend import HTTPRequest
 
-    release = threading.Event()
+@pytest.mark.parametrize("sync", [True, False])
+@pytest.mark.parametrize(("change", "code", "detail"), REFUSED_BEFORE_A_HANDLER)
+def test_an_observer_sees_why_a_delivery_was_refused(
+    platform: Platform, sync: bool, change: Any, code: str, detail: str | None
+) -> None:
+    client = platform.client()
+    seen: list[WebhookRejection] = []
+    client.on_rejected(seen.append)
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
+    given = {"headers": delivery.headers, "body": delivery.body, **change(delivery)}
+    if sync:
+        answer = client.handle_webhook("POST", given["headers"], given["body"])
+    else:
+        answer = asyncio.run(client.handle_webhook_async("POST", given["headers"], given["body"]))
+    assert answer.body == {"error": code}
+    assert seen == [WebhookRejection(seen[0].reason, detail)]
+    assert seen[0].reason == code
 
-    def slow(request: HTTPRequest) -> HTTPResponse:
-        if request.url.endswith("/v1/runtime/webhook-secrets") and platform.secrets_body:
-            release.wait(5)
-        return platform.transport(request)
 
-    client = platform.client(http_client=slow)
-    assert (
-        deliver(client, platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}))[0] == 200
+def test_an_observer_sees_a_genuine_delivery_this_client_does_not_serve(
+    platform: Platform,
+) -> None:
+    staging = platform.preview("staging")
+    client = platform.client(environment="production")
+    seen: list[WebhookRejection] = []
+
+    @client.on_rejected
+    async def observe(rejection: WebhookRejection) -> None:
+        seen.append(rejection)
+
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, environment=staging)
+    assert deliver(client, delivery)[0] == 401
+    assert [rejection.reason for rejection in seen] == [ErrorCode.ENVIRONMENT_MISMATCH]
+    deliver(client, platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}))
+    assert len(seen) == 1
+
+
+class Processed:
+    """A store that has seen everything."""
+
+    def claim(self, delivery_id: str) -> WebhookClaim:
+        return WebhookClaim(WebhookClaimState.PROCESSED)
+
+    def settle(self, delivery_id: str, token: str, processed: bool) -> None:
+        raise AssertionError("a repeat has no lease to settle")
+
+
+def test_an_observer_sees_a_repeat(platform: Platform) -> None:
+    client = platform.client(webhook_store=Processed())
+    handled: list[WebhookEvent] = []
+    seen: list[WebhookEvent] = []
+    client.on(WebhookEventType.SUBSCRIPTION_CREATED)(handled.append)
+    client.on_duplicate(seen.append)
+    delivery = platform.sign_webhook(
+        WebhookEventType.SUBSCRIPTION_CREATED, {"subscriptionId": "sub_1"}
     )
-    rotated = "fswh_" + base64.b64encode(b"r" * 32).decode()
-    platform.secrets_body = {
-        "secrets": [{"secret": rotated, "scope": "all", "environmentIds": [None]}],
-        "refreshAfterSeconds": 300,
-    }
-    statuses: list[int] = []
+    expected = {"ok": True, "kind": "duplicate", "id": delivery.id}
+    assert deliver(client, delivery) == (200, expected)
+    response = asyncio.run(client.handle_webhook_async("POST", delivery.headers, delivery.body))
+    assert response.body == expected
+    assert [(event.id, event.data["subscriptionId"]) for event in seen] == [
+        (delivery.id, "sub_1")
+    ] * 2
+    assert handled == []
 
-    def send() -> None:
-        delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {}, secret=rotated)
-        statuses.append(deliver(client, delivery)[0])
 
-    threads = [threading.Thread(target=send) for _ in range(3)]
-    for thread in threads:
-        thread.start()
-    time.sleep(0.2)
-    release.set()
-    for thread in threads:
-        thread.join()
-    assert statuses == [200, 200, 200]
-    assert platform.count("/v1/runtime/webhook-secrets") == 2
+def _raises(seen: Any) -> None:
+    raise RuntimeError("observer failed")
+
+
+async def _raises_later(seen: Any) -> None:
+    raise RuntimeError("observer failed")
+
+
+@pytest.mark.parametrize("observer", [_raises, _raises_later])
+def test_an_observer_that_fails_never_changes_the_answer(platform: Platform, observer: Any) -> None:
+    client = platform.client(webhook_store=Processed())
+    for register in (client.on_unknown, client.on_rejected, client.on_duplicate):
+        assert register(observer) is observer
+    delivery = platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, {})
+
+    async def both(headers: dict[str, str]) -> list[int]:
+        answers = [client.handle_webhook("POST", headers, delivery.body)]
+        answers.append(await client.handle_webhook_async("POST", headers, delivery.body))
+        return [answer.status for answer in answers]
+
+    assert asyncio.run(both(delivery.headers)) == [200, 200]
+    assert asyncio.run(both({})) == [400, 400]
+    fresh = platform.client()
+    fresh.on_unknown(observer)
+    newer = platform.sign_webhook("something.new", {})
+    assert deliver(fresh, newer)[0] == 200
+
+
+class Broken:
+    """A webhook store with one method that fails."""
+
+    def __init__(self, method: str) -> None:
+        self.method = method
+
+    def claim(self, delivery_id: str) -> WebhookClaim:
+        if self.method == "claim":
+            raise RuntimeError("it broke")
+        if self.method == "processed":
+            return WebhookClaim(WebhookClaimState.PROCESSED)
+        return WebhookClaim(WebhookClaimState.FRESH, "lease")
+
+    def settle(self, delivery_id: str, token: str, processed: bool) -> None:
+        if self.method == "settle":
+            raise RuntimeError("it broke")
+
+
+@pytest.mark.parametrize("entry", ["sync", "async"])
+@pytest.mark.parametrize("failing", ["handler", "claim", "settle", "on_unknown", "on_duplicate"])
+def test_every_failure_of_the_builders_code_leaves_a_trace(
+    platform: Platform, caplog: pytest.LogCaptureFixture, failing: str, entry: str
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="farthershore_backend")
+    store = Broken({"on_duplicate": "processed"}.get(failing, failing))
+    client = platform.client(webhook_store=store)
+    event_type = "payment.failed"
+    if failing == "on_unknown":
+        event_type = "something.new"
+
+    def explode(event: Any) -> None:
+        raise RuntimeError("it broke")
+
+    if failing == "handler":
+        client.on(WebhookEventType.PAYMENT_FAILED)(explode)
+    client.on_unknown(explode)
+    client.on_duplicate(explode)
+    delivery = platform.sign_webhook(event_type, {"subscriptionId": "sub_private"})
+    if entry == "sync":
+        client.handle_webhook("POST", delivery.headers, delivery.body)
+    else:
+        asyncio.run(client.handle_webhook_async("POST", delivery.headers, delivery.body))
+    (record,) = caplog.records
+    assert delivery.id in record.getMessage()
+    assert event_type in record.getMessage()
+    assert "it broke" in caplog.text
+    for secret in (
+        platform.secret_key,
+        "sub_private",
+        delivery.headers["x-fs-webhook-signature"],
+    ):
+        assert secret not in caplog.text
+
+
+def test_a_failed_rejection_observer_is_logged_with_the_reason(
+    platform: Platform, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="farthershore_backend")
+    client = platform.client()
+    client.on_rejected(_raises)
+    client.handle_webhook("POST", {}, b"private body")
+    (record,) = caplog.records
+    assert "missing_headers" in record.getMessage()
+    assert "observer failed" in caplog.text
+    assert "private body" not in caplog.text

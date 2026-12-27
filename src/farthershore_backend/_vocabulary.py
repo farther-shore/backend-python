@@ -125,6 +125,23 @@ def status_for_code(code: ErrorCode) -> int | None:
     return _STATUS[code]
 
 
+class SignatureRefusalReason(Value):
+    """The precise reason a signed request was refused.
+
+    It is sent as ``reason`` beside the error code, and only where it says
+    more than the code does.
+    """
+
+    CERTIFICATE_INVALID = "certificate_invalid"
+    """The platform certificate is malformed, forged or for another use."""
+    UNKNOWN_PLATFORM_ROOT = "unknown_platform_root"
+    """The certificate is under a root this release does not trust. Upgrade the SDK."""
+    CERTIFICATE_EXPIRED = "certificate_expired"
+    """The certificate is outside its validity. Check the machine's clock."""
+    KEY_NOT_AUTHORIZED = "key_not_authorized"
+    """The request was signed for a different secret key than this backend's."""
+
+
 class Transport(Value):
     """How a usage report reached the platform."""
 

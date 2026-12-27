@@ -1,9 +1,9 @@
 """Helpers for testing a backend that uses the Farther Shore SDK.
 
 A :class:`FakePlatform` stands in for Farther Shore. It serves the
-configuration and keys the SDK loads, signs requests the way the gateway
-does, and records the usage the backend reports. Nothing touches the
-network::
+configuration the SDK loads, signs requests and webhooks the way the platform
+does under a root of its own, and records the usage the backend reports.
+Nothing touches the network::
 
     from farthershore_backend.testing import FakePlatform, member
 
@@ -23,25 +23,21 @@ network::
 
 from __future__ import annotations
 
-import base64
 import json
-import os
 import secrets
 import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-from . import _names, _webhook_signing, _wire
+from . import _names, _signing, _wire
 from ._client import Client
 from ._http import HTTPRequest, HTTPResponse
 from ._platform import BOOTSTRAP_PATH, Environment
+from ._testing_keys import PlatformKeys
 from ._vocabulary import EnvironmentKind, ErrorCode, SubjectKind, WebhookEventType
 
 __all__ = [
@@ -53,8 +49,9 @@ __all__ = [
     "service",
 ]
 
-_KEY_ID = "fake-platform-key"
 _POLICY_VERSION = "pv_1"
+_REPORTS_PATH = "/_fs/usage/reports"
+_METERING_PATH = "/v1/metering/events"
 
 
 @dataclass(frozen=True)
@@ -136,11 +133,17 @@ class FakePlatform:
         secret_key: The secret key the platform accepts.
         business_id: The business it serves.
         backend_id: The backend it serves.
+        backend_slug: That backend's slug. Set it to the one your app passes
+            as ``Client(backend=...)``.
         route_id: The route requests are signed for by default.
-        webhook_secret: The signing secret of its webhook endpoint.
+        environment_epoch: The version of every environment, which requests
+            are signed with. Raise it to model an environment that was
+            deleted and created again.
+        report_url: The address requests are signed with for usage reported
+            later.
 
     Args:
-        signing_seed: 32 bytes to derive the signing key from. Give the same
+        signing_seed: Bytes to derive the signing keys from. Give the same
             seed to a platform in another process, such as a server started
             by the test, so requests signed here verify there.
     """
@@ -148,22 +151,32 @@ class FakePlatform:
     secret_key = "fsrt_test_fakeplatform"
     business_id = "biz_test"
     backend_id = "be_test"
+    backend_slug = "backend"
     route_id = "route_test"
+    environment_epoch = 1
     url = "http://farthershore.test"
+    report_url = "https://api.farthershore.test" + _REPORTS_PATH
 
     def __init__(self, *, signing_seed: bytes | None = None) -> None:
-        if signing_seed is None:
-            self._key = Ed25519PrivateKey.generate()
-        else:
-            self._key = Ed25519PrivateKey.from_private_bytes(signing_seed)
+        self._keys = PlatformKeys(signing_seed)
         self._lock = threading.Lock()
         self._reports: list[Report] = []
         self._fail = 0
-        self.webhook_secret = (
-            _webhook_signing.SECRET_PREFIX + base64.b64encode(os.urandom(32)).decode()
-        )
         self._previews: list[Environment] = []
         self._served: tuple[Environment, ...] | None = None
+
+    @property
+    def trusted_roots(self) -> tuple[_signing.PlatformRoot, ...]:
+        """The root this platform signs under, for ``Client(trusted_roots=...)``.
+
+        :meth:`client` passes it for you.
+        """
+        return (self._keys.root,)
+
+    @property
+    def key_id(self) -> str:
+        """The id of :attr:`secret_key`, which requests are signed for by default."""
+        return _signing.secret_key_id(self.secret_key)
 
     @property
     def production(self) -> Environment:
@@ -215,6 +228,7 @@ class FakePlatform:
             "secret_key": self.secret_key,
             "api_url": self.url,
             "http_client": self.transport,
+            "trusted_roots": self.trusted_roots,
         }
         settings.update(options)
         return Client(**settings)
@@ -244,6 +258,10 @@ class FakePlatform:
         at: float | None = None,
         environment: Environment | None = None,
         backend_id: str | None = None,
+        key_ids: Sequence[str] | None = None,
+        environment_epoch: int | None = None,
+        report_url: str | None = None,
+        sent_as: str | None = None,
     ) -> dict[str, str]:
         """Return the headers the gateway adds, so a request passes verification.
 
@@ -267,6 +285,15 @@ class FakePlatform:
             environment: The environment the request is for: a label from
                 :meth:`preview`. The default is production.
             backend_id: Sign for a backend other than :attr:`backend_id`.
+            key_ids: The ids of the secret keys the request is for, to model
+                one sent to a backend holding another key. An id is the
+                SHA-256 of the key, in lower-case hex.
+            environment_epoch: Sign for a version of the environment other
+                than :attr:`environment_epoch`.
+            report_url: Sign an address other than :attr:`report_url`.
+            sent_as: Send the request with another request id than the one
+                that is signed, so its headers are well formed but its
+                signature does not verify.
         """
         if backend_id is None:
             backend_id = self.backend_id
@@ -279,6 +306,8 @@ class FakePlatform:
             route_id = self.route_id
         if at is None:
             at = time.time()
+        if environment_epoch is None:
+            environment_epoch = self.environment_epoch
         timestamp = int(at)
         hashed = body
         if signed_body is not None:
@@ -297,28 +326,27 @@ class FakePlatform:
                 claims["environmentId"] = environment.id
             context_header = _wire.encode_context(claims)
             headers[_names.HEADER_CONTEXT] = context_header
-        signature = _wire.sign(
-            _wire.canonical_string(
-                method=method,
-                path=parts.path or "/",
-                query=parts.query,
-                body_hash=body_hash,
-                request_id=request_id,
-                timestamp=timestamp,
-                business_id=self.business_id,
-                backend_id=backend_id,
-                route_id=route_id,
-                policy_version=_POLICY_VERSION,
-                context_hash=_wire.hash_body(context_header.encode()),
-                environment_id=environment_id,
-            ),
-            self._key,
+        signed = _signing.RequestClaims(
+            method=method,
+            path=parts.path or "/",
+            query=parts.query,
+            body_hash=body_hash,
+            request_id=request_id,
+            timestamp=timestamp,
+            business_id=self.business_id,
+            backend_id=backend_id,
+            environment_id=environment_id,
+            environment_epoch=environment_epoch,
+            route_id=route_id,
+            policy_version=_POLICY_VERSION,
+            context_hash=_wire.hash_body(context_header.encode()),
+            key_ids=self._recipients(key_ids),
+            report_url=report_url or self.report_url,
         )
+        headers.update(self._keys.sign(signed, _names.HEADER_SIGNATURE))
         headers.update(
             {
-                _names.HEADER_SIGNATURE: signature,
-                _names.HEADER_KEY_ID: _KEY_ID,
-                _names.HEADER_REQUEST_ID: request_id,
+                _names.HEADER_REQUEST_ID: sent_as or request_id,
                 _names.HEADER_TIMESTAMP: str(timestamp),
                 _names.HEADER_BUSINESS_ID: self.business_id,
                 _names.HEADER_BACKEND_ID: backend_id,
@@ -328,9 +356,16 @@ class FakePlatform:
                 # Production is signed as an empty environment id, and the
                 # header must still be sent.
                 _names.HEADER_ENVIRONMENT_ID: environment_id,
+                _names.HEADER_ENVIRONMENT_EPOCH: str(environment_epoch),
+                _names.HEADER_REPORT_URL: signed.report_url,
             }
         )
         return headers
+
+    def _recipients(self, key_ids: Sequence[str] | None) -> tuple[str, ...]:
+        if key_ids is None:
+            key_ids = (self.key_id,)
+        return tuple(key_ids)
 
     def header_usage(self, headers: Mapping[str, str]) -> dict[str, dict[str, int]] | None:
         """Return the usage a response carries in its headers, as the gateway reads it.
@@ -355,7 +390,7 @@ class FakePlatform:
         data: Mapping[str, Any],
         *,
         delivery_id: str | None = None,
-        secret: str | None = None,
+        key_ids: Sequence[str] | None = None,
         at: float | None = None,
         environment: Environment | None = None,
     ) -> SignedWebhook:
@@ -368,7 +403,8 @@ class FakePlatform:
                 :meth:`Client.on_unknown`.
             data: The event's payload.
             delivery_id: The delivery id. The default is unique per call.
-            secret: Sign with this secret instead of :attr:`webhook_secret`.
+            key_ids: The ids of the secret keys that may receive the event,
+                to model one meant for another backend. See :meth:`sign`.
             at: When the delivery is signed, as seconds since the epoch.
             environment: The environment the event happened in: a label from
                 :meth:`preview`. The default is production.
@@ -378,7 +414,7 @@ class FakePlatform:
         now = at
         if now is None:
             now = time.time()
-        created_at = datetime.fromtimestamp(now, tz=timezone.utc).isoformat(timespec="milliseconds")
+        created_at = datetime.fromtimestamp(now, tz=UTC).isoformat(timespec="milliseconds")
         body = json.dumps(
             {
                 "id": delivery_id,
@@ -391,11 +427,14 @@ class FakePlatform:
             },
             separators=(",", ":"),
         ).encode()
-        headers = _webhook_signing.sign_webhook(
-            secrets=[secret or self.webhook_secret],
+        headers = self._sign_delivery(
+            body,
             delivery_id=delivery_id,
+            event_type=str(event_type),
+            business_id=self.business_id,
+            environment_id=label.id or "",
             timestamp=int(now),
-            body=body,
+            key_ids=key_ids,
         )
         headers.update(
             {
@@ -405,67 +444,76 @@ class FakePlatform:
         )
         return SignedWebhook(id=delivery_id, body=body, headers=headers)
 
+    def _sign_delivery(
+        self,
+        body: bytes,
+        *,
+        delivery_id: str,
+        event_type: str,
+        business_id: str,
+        environment_id: str,
+        timestamp: int,
+        key_ids: Sequence[str] | None = None,
+    ) -> dict[str, str]:
+        claims = _signing.WebhookClaims(
+            webhook_id=delivery_id,
+            timestamp=timestamp,
+            business_id=business_id,
+            environment_id=environment_id,
+            event_type=event_type,
+            body_hash=_wire.hash_body(body),
+            key_ids=self._recipients(key_ids),
+        )
+        return {
+            **self._keys.sign(claims, _names.HEADER_WEBHOOK_SIGNATURE),
+            _names.HEADER_WEBHOOK_ID: delivery_id,
+            _names.HEADER_WEBHOOK_TIMESTAMP: str(timestamp),
+        }
+
     def transport(self, request: HTTPRequest) -> HTTPResponse:
         """Answer a call the SDK makes to the Farther Shore API."""
         path = urlsplit(request.url).path
         headers = {name.lower(): value for name, value in request.headers.items()}
-        if path == "/.well-known/jwks.json":
-            public = self._key.public_key().public_bytes(
-                serialization.Encoding.Raw, serialization.PublicFormat.Raw
-            )
-            return _json(
-                200,
-                {
-                    "keys": [
-                        {
-                            "kty": "OKP",
-                            "crv": "Ed25519",
-                            "kid": _KEY_ID,
-                            "x": _wire.encode_base64url(public),
-                        }
-                    ]
-                },
-            )
         if headers.get(_names.LOWER_AUTHORIZATION) != _names.BEARER + self.secret_key:
             return _json(401, _error(ErrorCode.INVALID_TOKEN.value, "unknown secret key"))
         if path == BOOTSTRAP_PATH:
-            return _json(200, self._bootstrap())
-        if path == "/v1/metering/events":
+            return self._answer_bootstrap(request.body or b"{}")
+        if path in (_REPORTS_PATH, _METERING_PATH):
             return self._receive_report(headers, request.body or b"")
-        if path == "/v1/runtime/webhook-secrets":
-            return _json(
-                200,
-                {
-                    "secrets": [
-                        {
-                            "secret": self.webhook_secret,
-                            "scope": "all",
-                            "environmentIds": [None, *(e.id for e in self._previews)],
-                        }
-                    ],
-                    "refreshAfterSeconds": 300,
-                },
-            )
         if path in ("/v1/runtime/health", "/v1/runtime/drift"):
             return _json(200, {"ok": True})
         return _json(404, _error("not_found", "no such endpoint"))
 
+    def _answer_bootstrap(self, body: bytes) -> HTTPResponse:
+        target = json.loads(body).get("target")
+        if target is None:
+            return _json(200, self._bootstrap())
+        label = self._labelled(target["environment"])
+        if label is None or target["backend"] not in (self.backend_id, self.backend_slug):
+            return _json(404, _error("target_not_found", "no such backend in that environment"))
+        answer = self._bootstrap()
+        answer["environment"] = {
+            **answer["environment"],
+            "id": label.id,
+            "epoch": self.environment_epoch,
+        }
+        return _json(200, answer)
+
+    def _labelled(self, name: str) -> Environment | None:
+        if name == EnvironmentKind.PRODUCTION.value:
+            return _PRODUCTION_LABEL
+        return next((e for e in self._previews if name in (e.id, e.slug, e.name)), None)
+
     def _bootstrap(self) -> dict[str, Any]:
         return {
             "business": {"id": self.business_id, "slug": "test"},
-            "backend": {"id": self.backend_id, "slug": "backend", "name": "Backend"},
+            "backend": {"id": self.backend_id, "slug": self.backend_slug, "name": "Backend"},
             "backendIds": [self.backend_id],
             "environments": [_label(e) for e in (_PRODUCTION_LABEL, *self._previews)],
-            "environment": {"id": None, "kind": "test", **self._key_scope()},
-            "verification": {
-                "required": True,
-                "jwksUrl": self.url + "/.well-known/jwks.json",
-                "clockSkewSeconds": 5,
-                "replayWindowSeconds": 300,
-            },
+            "environment": {"kind": "test", **self._key_scope()},
             "metering": {
                 "enabled": True,
-                "endpoint": "/v1/metering/events",
+                "endpoint": _METERING_PATH,
                 "credential": self.secret_key,
                 "allowedMeters": [],
                 "allowedRoutes": [],
@@ -483,14 +531,18 @@ class FakePlatform:
         served = self._served
         if served is None:
             accepts = {EnvironmentKind.PRODUCTION.value: True, "nonProduction": "all"}
-            return {"scope": "all", "accepts": accepts}
+            return {"id": None, "scope": "all", "accepts": accepts}
         production = any(e.id is None for e in served)
         previews = [e.id for e in served if e.id is not None]
-        scope = f"env:{','.join(previews)}"
+        environment_id = None
+        scope = "selected"
         if production and not previews:
             scope = EnvironmentKind.PRODUCTION.value
+        elif len(previews) == 1 and not production:
+            environment_id = previews[0]
+            scope = f"env:{environment_id}"
         accepts = {EnvironmentKind.PRODUCTION.value: production, "nonProduction": previews}
-        return {"scope": scope, "accepts": accepts}
+        return {"id": environment_id, "scope": scope, "accepts": accepts}
 
     def _receive_report(self, headers: Mapping[str, str], body: bytes) -> HTTPResponse:
         with self._lock:
@@ -513,8 +565,8 @@ class FakePlatform:
             )
         except (ValueError, KeyError, TypeError, AttributeError):
             return _json(400, _error("invalid_metering_event", "the event is malformed"))
-        if not report.usage:
-            return _json(422, _error("post_stream_usage_empty", "the event names no meter"))
+        if not report.usage and not report.units_consumed:
+            return _json(422, _error("post_stream_usage_empty", "the event reports no usage"))
         with self._lock:
             self._reports.append(report)
         return _json(202, {"ok": True})

@@ -5,7 +5,7 @@ from __future__ import annotations
 import email.utils
 import uuid
 from collections.abc import Callable
-from datetime import timezone
+from datetime import UTC
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from . import _names, _wire
@@ -63,8 +63,6 @@ class PostStreamDelivery:
         if not metering.enabled:
             raise ReportError("metering is not enabled")
         meters = meter_totals(measurements)
-        if not meters:
-            raise ReportError("usage delivered after the response starts must name a meter")
         self._check_limits(metering, meters)
         event: dict[str, Any] = {
             "requestId": context.request_id,
@@ -78,7 +76,9 @@ class PostStreamDelivery:
             event["measurementsVersion"] = MEASUREMENTS_VERSION
             event["measurements"] = measurements
         body = dumps(event)
-        endpoint = metering.endpoint
+        # The gateway signs the address into every request. The configured one
+        # covers only a context without it.
+        endpoint = context.report_url or metering.endpoint
         if not endpoint.startswith(("http://", "https://")):
             endpoint = self._api_url + endpoint
         self.send(endpoint, metering.credential, body, lambda _: None)
@@ -167,7 +167,7 @@ class PostStreamDelivery:
             except (TypeError, ValueError):
                 return None
             if at.tzinfo is None:
-                at = at.replace(tzinfo=timezone.utc)
+                at = at.replace(tzinfo=UTC)
             return max(0.0, at.timestamp() - self._now())
         # `not >= 0` also refuses NaN, which no comparison accepts.
         if not seconds >= 0:

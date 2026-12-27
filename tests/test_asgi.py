@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -114,6 +115,37 @@ def test_the_app_reads_the_body_again_and_then_sees_the_disconnect(platform: Pla
     ]
 
 
+def test_a_body_something_read_first_is_refused_as_that(platform: Platform) -> None:
+    """A wrapper that read the body leaves only the disconnect behind it."""
+    ran: list[str] = []
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        ran.append("app")
+        await ok(scope, receive, send)
+
+    exchange = Exchange([])
+    run(FartherShoreMiddleware(app, platform.client()), scope(platform, body=b'{"q":1}'), exchange)
+    assert (exchange.status, exchange.json) == (400, {"error": ErrorCode.RAW_BODY_UNAVAILABLE})
+    assert ran == []
+
+
+def test_a_caller_that_has_gone_is_not_answered(platform: Platform) -> None:
+    """Sending fails once the caller has gone: the request still fails closed."""
+    ran: list[str] = []
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        ran.append("app")
+
+    class Gone(Exchange):
+        async def send(self, message: dict[str, Any]) -> None:
+            raise OSError("the connection is closed")
+
+    request = scope(platform, body=b'{"q":1}')
+    with pytest.raises(OSError, match="closed"):
+        run(FartherShoreMiddleware(app, platform.client()), request, Gone([]))
+    assert ran == []
+
+
 def test_an_unsigned_request_is_refused_before_its_body_is_read(platform: Platform) -> None:
     exchange = Exchange(body_messages(b"x" * 100))
     run(FartherShoreMiddleware(ok, platform.client()), scope(platform, signed=False), exchange)
@@ -184,7 +216,7 @@ def test_the_handler_sees_the_context_and_no_platform_headers(platform: Platform
     assert seen["context"].principal.org_id == "org-1"
     assert seen["state"]["db"] == "pool"
     assert "farthershore" not in request["state"]
-    assert any(name == b"x-fs-signature" for name, _ in request["headers"])
+    assert any(name == b"x-fs-signature-v2" for name, _ in request["headers"])
 
 
 def test_usage_headers_replace_any_the_app_set_itself(platform: Platform) -> None:
@@ -293,10 +325,10 @@ def test_the_path_is_taken_as_sent(platform: Platform) -> None:
 
 def test_the_first_of_a_repeated_header_is_used(platform: Platform) -> None:
     request = scope(platform)
-    request["headers"].append((b"x-fs-signature", b"A" * 86))
+    request["headers"].append((b"x-fs-signature-v2", b"A" * 86))
     assert run(FartherShoreMiddleware(ok, platform.client()), request, Exchange()).status == 200
     request = scope(platform)
-    request["headers"].insert(0, (b"X-FS-Signature", b"A" * 86))
+    request["headers"].insert(0, (b"X-FS-Signature-V2", b"A" * 86))
     exchange = run(FartherShoreMiddleware(ok, platform.client()), request, Exchange())
     assert exchange.json == {"error": ErrorCode.BAD_SIGNATURE}
 
@@ -457,7 +489,6 @@ def test_concurrent_first_requests_share_one_load(platform: Platform) -> None:
 
     asyncio.run(main())
     assert platform.count("/v1/runtime/bootstrap") == 1
-    assert platform.count("/.well-known/jwks.json") == 1
     # Two hundred waiting requests take one worker thread, not two hundred.
     assert len(threads) == 1
 
@@ -622,3 +653,31 @@ def test_stream_meter_end_async(platform: Platform) -> None:
 def test_the_middleware_takes_the_client_explicitly() -> None:
     with pytest.raises(TypeError):
         FartherShoreMiddleware(ok)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("kind", ["http", "websocket"])
+def test_a_refusal_is_logged_even_when_the_caller_has_gone(
+    kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        raise AssertionError("a refused request reached the app")
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Any) -> None:
+        raise ConnectionResetError
+
+    scope = {
+        "type": kind,
+        "method": "GET",
+        "path": "/",
+        "raw_path": b"/",
+        "query_string": b"",
+        "headers": [],
+    }
+    caplog.set_level(logging.WARNING, logger="farthershore_backend")
+    guarded = FartherShoreMiddleware(app, client=Platform().client())
+    with pytest.raises(ConnectionResetError):
+        asyncio.run(guarded(scope, receive, send))
+    assert "request rejected (missing_signature)" in caplog.text

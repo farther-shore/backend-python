@@ -12,6 +12,7 @@ from farthershore_backend import (
     Client,
     Context,
     ErrorCode,
+    HTTPRequest,
     HTTPResponse,
     IncomingRequest,
     ReportError,
@@ -417,7 +418,7 @@ def test_close_reports_whether_deliveries_finished(platform: Platform, clock: Cl
     slow = platform.transport
 
     def transport(request):
-        if request.url.endswith("/v1/metering/events"):
+        if request.url.endswith("/_fs/usage/reports"):
             release.wait(5)
         return slow(request)
 
@@ -466,7 +467,7 @@ def test_post_stream_event_shape_and_signature(platform: Platform, clock: Clock)
     sent: list[Any] = []
 
     def transport(request):
-        if request.url.endswith("/v1/metering/events"):
+        if request.url.endswith("/_fs/usage/reports"):
             sent.append(request)
         return platform.transport(request)
 
@@ -495,7 +496,7 @@ def test_post_stream_event_shape_and_signature(platform: Platform, clock: Clock)
         request.body, platform.secret_key
     )
     assert request.headers["Authorization"] == f"Bearer {platform.secret_key}"
-    assert request.url == "http://farthershore.test/v1/metering/events"
+    assert request.url == "https://api.farthershore.test/_fs/usage/reports"
 
 
 def test_stream_warning_when_the_route_does_not_declare_post_stream_billing(
@@ -517,7 +518,7 @@ class Flaky:
         self.attempts = 0
 
     def __call__(self, request):
-        if not request.url.endswith("/v1/metering/events"):
+        if not request.url.endswith("/_fs/usage/reports"):
             return self.platform.transport(request)
         self.attempts += 1
         if self.responses:
@@ -600,5 +601,36 @@ def test_fail_next_reports_in_the_test_kit(
     platform.fail_next_reports(2)
     context, _ = verified(platform, client, clock, response=None)
     context.report(CALL)
-    assert platform.count("/v1/metering/events") == 3
+    assert platform.count("/_fs/usage/reports") == 3
+    assert len(platform.reports) == 1
+
+
+def test_late_usage_goes_to_the_address_signed_into_the_request(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    sent: list[HTTPRequest] = []
+    inner = platform.transport
+
+    def transport(request: HTTPRequest) -> HTTPResponse:
+        sent.append(request)
+        return inner(request)
+
+    client = platform.client(_now=clock, http_client=transport)
+    address = "https://pr-12.customers.example:8443/_fs/usage/reports"
+    platform.overrides["metering"] = {"endpoint": "/v1/elsewhere"}
+    context, state = verified(platform, client, clock, report_url=address)
+    assert context.report_url == address
+    state.start()
+    context.report(CALL)
+    assert [request.url for request in sent][-1] == address
+
+
+def test_late_usage_falls_back_to_the_configured_address(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    context, state = verified(platform, client, clock)
+    context._report_url = ""
+    state.start()
+    context.report(CALL)
+    assert platform.calls[-1] == "/v1/metering/events"
     assert len(platform.reports) == 1

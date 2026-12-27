@@ -1,35 +1,27 @@
-"""The signature scheme of platform webhooks.
+"""Verifying a platform webhook delivery.
 
-Deliveries are signed with the Standard Webhooks scheme: HMAC-SHA256 over
-``<webhook-id>.<webhook-timestamp>.<body>``.
+A delivery is signed like a request: a pinned platform root certifies the
+signing key, and the signature names the secret keys that may receive the
+event. Nothing is fetched and no separate signing secret exists.
 """
 
 from __future__ import annotations
 
-import base64
-import binascii
-import hashlib
-import hmac
-import math
 import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from typing import Any, Final
 
-from . import _names
-from ._errors import WebhookVerificationError
-from ._vocabulary import WebhookVerificationReason
+from . import _names, _signing, _wire
+from ._errors import ConfigurationError, WebhookVerificationError
+from ._vocabulary import ErrorCode, WebhookVerificationReason
 
-TOLERANCE_SECONDS = 300
-SECRET_PREFIX = "fswh_"
-# The prefix of a Standard Webhooks secret, also accepted.
-_STANDARD_SECRET_PREFIX = "whsec_"
-# The scheme version of a signature: "v1,<base64 HMAC>".
-_SIGNATURE_VERSION = "v1,"
-
-_TIMESTAMP = re.compile(r"[0-9]{1,12}")
-_NOT_BASE64 = re.compile(r"[^A-Za-z0-9+/]")
+_TIMESTAMP = re.compile(r"0|[1-9][0-9]{0,11}")
+# What a verification error adds to its reason when no refusal code says it.
+_DETAIL_KEY_IDS: Final = "key_ids"
+_DETAIL_BODY: Final = "malformed_body"
 
 
 @dataclass(frozen=True)
@@ -37,150 +29,154 @@ class WebhookDelivery:
     """A delivery that passed :func:`verify_webhook`.
 
     Attributes:
-        id: The ``webhook-id``. It is the same on every retry and redelivery
-            of one event.
+        id: The delivery id. It is the same on every retry and redelivery of
+            one event.
         signed_at: When this attempt was signed.
+        business_id: The business the event is for.
+        environment_id: The environment it happened in, or ``None`` for
+            production.
+        type: The event type.
     """
 
     id: str
     signed_at: datetime
-
-
-def _decode_base64(text: str) -> bytes:
-    cleaned = _NOT_BASE64.sub("", text.replace("-", "+").replace("_", "/"))
-    cleaned = cleaned[: len(cleaned) - (len(cleaned) % 4 == 1)]
-    try:
-        return base64.b64decode(cleaned + "=" * (-len(cleaned) % 4))
-    except binascii.Error:
-        return b""
-
-
-def secret_key_bytes(secret: str) -> bytes:
-    """Resolve a signing secret to its HMAC key.
-
-    An empty key is refused: anyone could reproduce it.
-    """
-    if secret.startswith(SECRET_PREFIX):
-        key = _decode_base64(secret[len(SECRET_PREFIX) :])
-    elif secret.startswith(_STANDARD_SECRET_PREFIX):
-        key = _decode_base64(secret[len(_STANDARD_SECRET_PREFIX) :])
-    else:
-        key = secret.encode("utf-8")
-    if not key:
-        raise ValueError("webhook secret resolves to an empty signing key")
-    return key
-
-
-def _mac(key: bytes, delivery_id: str, timestamp: int, body: bytes) -> bytes:
-    content = f"{delivery_id}.{timestamp}.".encode("utf-8", "surrogateescape") + body
-    return hmac.new(key, content, hashlib.sha256).digest()
-
-
-def sign_webhook(
-    *, secrets: Sequence[str], delivery_id: str, timestamp: int, body: bytes
-) -> dict[str, str]:
-    """Build the three signature headers for one delivery."""
-    if not secrets:
-        raise ValueError("at least one secret is required")
-    signatures = [
-        _SIGNATURE_VERSION
-        + base64.b64encode(_mac(secret_key_bytes(s), delivery_id, timestamp, body)).decode()
-        for s in secrets
-    ]
-    return {
-        _names.HEADER_WEBHOOK_ID: delivery_id,
-        _names.HEADER_WEBHOOK_TIMESTAMP: str(timestamp),
-        _names.HEADER_WEBHOOK_SIGNATURE: " ".join(signatures),
-    }
-
-
-def signed_fields(
-    headers: Mapping[str, str], now: float, tolerance_seconds: int
-) -> tuple[str, int, str]:
-    """Return the delivery id, timestamp and signatures, checked without a secret."""
-    delivery_id = headers.get(_names.HEADER_WEBHOOK_ID)
-    timestamp_raw = headers.get(_names.HEADER_WEBHOOK_TIMESTAMP)
-    signature_raw = headers.get(_names.HEADER_WEBHOOK_SIGNATURE)
-    if not delivery_id or not timestamp_raw or not signature_raw:
-        raise WebhookVerificationError(WebhookVerificationReason.MISSING_HEADERS)
-    if not _TIMESTAMP.fullmatch(timestamp_raw):
-        raise WebhookVerificationError(WebhookVerificationReason.INVALID_TIMESTAMP)
-    timestamp = int(timestamp_raw)
-    if abs(math.floor(now) - timestamp) > tolerance_seconds:
-        raise WebhookVerificationError(WebhookVerificationReason.TIMESTAMP_OUT_OF_TOLERANCE)
-    return delivery_id, timestamp, signature_raw
-
-
-def matching_secrets(
-    body: bytes,
-    headers: Mapping[str, str],
-    secrets: Sequence[str],
-    now: float,
-    tolerance_seconds: int,
-) -> tuple[str, int, list[str]]:
-    """Return the delivery id, its timestamp and the secrets that verify it."""
-    delivery_id, timestamp, signature_raw = signed_fields(headers, now, tolerance_seconds)
-    presented = [
-        _decode_base64(entry[len(_SIGNATURE_VERSION) :])
-        for entry in signature_raw.split(" ")
-        if entry.startswith(_SIGNATURE_VERSION)
-    ]
-    matching: list[str] = []
-    for secret in secrets:
-        try:
-            key = secret_key_bytes(secret)
-        except ValueError:
-            continue
-        expected = _mac(key, delivery_id, timestamp, body)
-        if any(hmac.compare_digest(candidate, expected) for candidate in presented):
-            matching.append(secret)
-    if not matching:
-        raise WebhookVerificationError(WebhookVerificationReason.NO_MATCHING_SIGNATURE)
-    return delivery_id, timestamp, matching
+    business_id: str
+    environment_id: str | None
+    type: str
 
 
 def lower(headers: Mapping[str, str]) -> dict[str, str]:
     return {name.lower(): value for name, value in headers.items()}
 
 
+def _claims_of(body: bytes) -> tuple[dict[str, Any], str, str, str]:
+    """Return the envelope, and the business, environment and type it states."""
+    envelope = _wire.loads_strict(body)
+    if not isinstance(envelope, dict):
+        raise ValueError("not an event")
+    business_id, event_type = envelope.get("businessId"), envelope.get("type")
+    environment_id = envelope.get("environmentId")
+    if environment_id is None:
+        environment_id = ""
+    if not all(isinstance(value, str) for value in (business_id, event_type, environment_id)):
+        raise ValueError("not an event")
+    return envelope, str(business_id), environment_id, str(event_type)
+
+
+def check_delivery(
+    body: bytes,
+    headers: Mapping[str, str],
+    *,
+    key_id: str,
+    roots: Sequence[_signing.PlatformRoot],
+    now: float,
+) -> tuple[WebhookDelivery, dict[str, Any]]:
+    """Verify a delivery and return it with its envelope. Header names are lower case."""
+    signature = headers.get(_names.HEADER_WEBHOOK_SIGNATURE)
+    certificate = headers.get(_names.HEADER_CERTIFICATE)
+    delivery_id = headers.get(_names.HEADER_WEBHOOK_ID)
+    timestamp_raw = headers.get(_names.HEADER_WEBHOOK_TIMESTAMP)
+    key_ids_raw = headers.get(_names.HEADER_KEY_IDS)
+    if not signature or not certificate or not delivery_id or not timestamp_raw or not key_ids_raw:
+        raise WebhookVerificationError(WebhookVerificationReason.MISSING_HEADERS)
+    if not _TIMESTAMP.fullmatch(timestamp_raw):
+        raise WebhookVerificationError(WebhookVerificationReason.INVALID_TIMESTAMP)
+    try:
+        key_ids = _signing.parse_key_ids(key_ids_raw)
+    except ValueError:
+        raise WebhookVerificationError(
+            WebhookVerificationReason.MISSING_HEADERS, _DETAIL_KEY_IDS
+        ) from None
+    try:
+        envelope, business_id, environment_id, event_type = _claims_of(body)
+    except (ValueError, RecursionError):
+        raise WebhookVerificationError(
+            WebhookVerificationReason.NO_MATCHING_SIGNATURE, _DETAIL_BODY
+        ) from None
+    timestamp = int(timestamp_raw)
+    body_hash = _wire.hash_body(body)
+    try:
+        _signing.verify_signed(
+            _signing.WebhookClaims(
+                webhook_id=delivery_id,
+                timestamp=timestamp,
+                business_id=business_id,
+                environment_id=environment_id,
+                event_type=event_type,
+                body_hash=body_hash,
+                key_ids=key_ids,
+            ),
+            certificate=certificate,
+            signature=signature,
+            body_hash=body_hash,
+            key_id=key_id,
+            roots=roots,
+            now=now,
+        )
+    except _signing.SignatureRefused as refused:
+        reason = WebhookVerificationReason.NO_MATCHING_SIGNATURE
+        # An expired certificate is not a late delivery: a retry would carry
+        # a newer timestamp and be refused all the same.
+        if refused.code is ErrorCode.EXPIRED_SIGNATURE and refused.reason is None:
+            reason = WebhookVerificationReason.TIMESTAMP_OUT_OF_TOLERANCE
+        detail = refused.code.value
+        if refused.reason is not None:
+            detail = refused.reason.value
+        raise WebhookVerificationError(reason, detail) from None
+    delivery = WebhookDelivery(
+        id=delivery_id,
+        signed_at=datetime.fromtimestamp(timestamp, tz=UTC),
+        business_id=business_id,
+        environment_id=environment_id or None,
+        type=event_type,
+    )
+    return delivery, envelope
+
+
 def verify_webhook(
     body: bytes | str,
     headers: Mapping[str, str],
-    secrets: Sequence[str],
+    secret_key: str,
     *,
-    tolerance_seconds: int = TOLERANCE_SECONDS,
     now: float | None = None,
+    trusted_roots: Sequence[_signing.PlatformRoot] = _signing.PINNED_PLATFORM_ROOTS,
 ) -> WebhookDelivery:
-    """Check one webhook delivery's signature and timestamp.
+    """Check that the platform signed one webhook delivery for this backend.
 
     This is the low-level check, for a receiver you mount yourself. The
     middleware already answers ``/_fs/webhooks`` and calls the handlers
-    registered with :meth:`Client.on`.
+    registered with :meth:`Client.on`. It makes no network call, and it does
+    not compare the business or the environment with your own: both are on
+    the result.
 
     Args:
         body: The raw request body, exactly as received.
         headers: The request headers. Names are matched without regard to
             case.
-        secrets: The accepted signing secrets. Pass the current and the
-            previous one while rotating.
-        tolerance_seconds: How far the delivery's timestamp may be from the
-            clock, in either direction.
+        secret_key: The backend's secret key. A delivery is accepted only
+            when the platform signed it for this key.
         now: The current time as seconds since the epoch. Defaults to the
             system clock.
+        trusted_roots: The platform roots to trust. Only a test passes its
+            own.
 
     Raises:
-        WebhookVerificationError: The delivery is not authentic or not
-            recent.
+        WebhookVerificationError: The delivery is not authentic, not for this
+            key or not recent.
+        ConfigurationError: ``secret_key`` is not a backend secret key.
     """
-    if isinstance(body, str):
-        raw = body.encode("utf-8")
-    else:
-        raw = bytes(body)
+    if not isinstance(secret_key, str) or not _wire.is_secret_key(secret_key):
+        raise ConfigurationError("secret_key must be this backend's secret key")
+    raw = body
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
     if now is None:
         now = time.time()
-    delivery_id, timestamp, _ = matching_secrets(
-        raw, lower(headers), secrets, now, tolerance_seconds
+    delivery, _ = check_delivery(
+        bytes(raw),
+        lower(headers),
+        key_id=_signing.secret_key_id(secret_key),
+        roots=trusted_roots,
+        now=now,
     )
-    return WebhookDelivery(
-        id=delivery_id, signed_at=datetime.fromtimestamp(timestamp, tz=timezone.utc)
-    )
+    return delivery

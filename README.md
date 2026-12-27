@@ -1,8 +1,5 @@
 # Farther Shore Backend SDK for Python
 
-> [!WARNING]
-> **Currently broken — not suitable for production use yet.** This SDK has not yet been updated for Farther Shore's platform signatures v2 cutover and will reject live gateway requests and webhooks. Use [`@farthershore/backend`](https://www.npmjs.com/package/@farthershore/backend) (`0.32.0+`) for production backends until v2 support lands here.
-
 [![PyPI version](https://img.shields.io/pypi/v/farthershore-backend.svg)](https://pypi.org/project/farthershore-backend/)
 [![Python versions](https://img.shields.io/pypi/pyversions/farthershore-backend.svg)](https://pypi.org/project/farthershore-backend/)
 
@@ -20,7 +17,9 @@ this SDK:
 - **receives platform webhooks**, such as a new subscription or a failed payment.
 
 It works with any [ASGI](#asgi-and-starlette) or [WSGI](#wsgi) app and has
-integrations for [FastAPI](#fastapi), [Flask](#flask) and [Django](#django).
+integrations for [FastAPI](#fastapi), [Flask](#flask), [Django](#django),
+[Django REST Framework](#django-rest-framework), [Litestar](#litestar) and
+[Quart](#quart), and a recipe for [aiohttp](#aiohttp).
 It is fully typed, and its only dependency is
 [`cryptography`](https://cryptography.io).
 
@@ -45,9 +44,11 @@ It is fully typed, and its only dependency is
 
 ## Requirements
 
-- Python 3.10 or later (CPython; the free-threaded 3.14 build is tested).
+- Python 3.11 or later (CPython; the free-threaded 3.14 build is tested).
 - A Farther Shore business with a backend, and that backend's secret key
   (`fsrt_live_...` or `fsrt_test_...`).
+- Version 0.4.0 or later of this package. Earlier versions cannot verify the
+  signatures the platform sends today.
 
 ## Installation
 
@@ -59,7 +60,8 @@ The framework integrations need only the framework itself. An extra pins a
 version this SDK is tested with:
 
 ```sh
-pip install "farthershore-backend[fastapi]"   # or [starlette], [flask], [django]
+pip install "farthershore-backend[fastapi]"
+# or [starlette], [flask], [django], [drf], [litestar], [quart]
 ```
 
 ## Quick start
@@ -101,13 +103,15 @@ Not using FastAPI? See [Frameworks](#frameworks).
 The middleware attaches a `Context` to every request it lets through. Each
 framework integration reads it its own way; all of them return the same object.
 
-| Attribute        | What it holds                                                                     |
-| ---------------- | --------------------------------------------------------------------------------- |
-| `principal`      | The caller: `org_id` plus a member or a service account. `None` if there is none. |
-| `permissions`    | The caller's permissions.                                                         |
-| `environment`    | Which of your business's environments the request was made in.                    |
-| `request_id`     | The request's id across the platform, for logs and support.                       |
-| `signed_context` | The subscription, plan and subscriber the request is served under.                |
+| Attribute           | What it holds                                                                      |
+| ------------------- | ---------------------------------------------------------------------------------- |
+| `principal`         | The caller: `org_id` plus a member or a service account. `None` if there is none.  |
+| `permissions`       | The caller's permissions.                                                          |
+| `environment`       | Which of your business's environments the request was made in.                     |
+| `environment_epoch` | The version of that environment. It changes when one is deleted and created again. |
+| `request_id`        | The request's id across the platform, for logs and support.                        |
+| `signed_context`    | The subscription, plan and subscriber the request is served under.                 |
+| `report_url`        | Where to report [usage that outlives the request](#background-usage-no-request).   |
 
 A signed request can arrive with no caller. `require_principal` refuses those,
 and returns a `CallerContext`, whose `principal` and `signed_context` are never
@@ -220,8 +224,9 @@ your customer sees the response.
 ### After the response
 
 Usage reported after the response has started cannot ride its headers, so it
-is delivered with one signed call to the platform. The same goes for work that
-finishes after the handler returns: keep the context and report from there.
+is delivered with one signed call to the address the gateway signed into the
+request. The same goes for work that finishes after the handler returns: keep
+the context and report from there.
 
 ```python
 import threading
@@ -263,8 +268,9 @@ async def complete(caller: Caller):
 
 When the response ends, the middleware reports the total once. A customer who
 disconnects halfway is billed for what they received. Delivery runs in the
-background and never holds the response open. Call `meter.abort()` to report
-nothing.
+background and never holds the response open. `meter.end()` reports the total
+earlier, and `meter.abort()` does the same for a stream you cut short: what was
+added is still reported.
 
 Under WSGI a server learns that a client went away only when a write fails, so
 a stream that stops writing is settled when the server next writes or closes
@@ -272,14 +278,9 @@ the response.
 
 ### Background usage: no request
 
-> **Not available yet.** This SDK does not yet read the report address from a
-> verified request, so its reports cannot reach the platform. Background usage
-> reporting works only in the Node SDK for now.
-
 Some usage has no request behind it: a running sandbox, stored data, a nightly
-job. Declare it in your business with `fs.backgroundUsage()`, save the
-customer's `subscriber_id` and the report address when they start the work, and
-report while it runs:
+job. Declare it in your business with `fs.backgroundUsage()`, save who it is
+for when the customer starts the work, and report while it runs:
 
 ```python
 from datetime import datetime, timezone
@@ -287,6 +288,13 @@ from datetime import datetime, timezone
 from farthershore_backend import Client, Usage
 
 fs = Client()
+
+
+def start_sandbox(caller, sandbox):
+    """Handle the request that starts the work."""
+    sandbox.subscriber_id = caller.signed_context.subscriber_id
+    sandbox.report_url = caller.report_url
+    sandbox.save()
 
 
 def report_minute(sandbox):
@@ -303,8 +311,8 @@ def report_minute(sandbox):
         sandbox.stop()
 ```
 
-`report_url` is the report address of one of the customer's requests. The amount
-is the same `Usage` a request reports. It is drawn from the same balance and
+Any verified request of that customer has the right `report_url`. The amount is
+the same `Usage` a request reports. It is drawn from the same balance and
 counted against the same limits as the customer's requests. The work has already
 happened, so a report is counted even when nothing is left, and `stop` tells you
 to end the work. `stop_reason` is a `BackgroundUsageStopReason`. The work can
@@ -320,8 +328,9 @@ In async code, await `report_background_usage_async`.
 
 Farther Shore tells your backend about events such as a new subscription or a
 failed payment by calling `POST /_fs/webhooks`. The middleware answers that
-path itself: it checks each delivery's signature, then calls the handler you
-registered for its type.
+path itself: it checks that the platform signed the delivery for your secret
+key, within the last minute, then calls the handler you registered for its
+type.
 
 ```python
 from farthershore_backend import Client, WebhookEventType
@@ -350,8 +359,12 @@ fails when the handler is registered. `event.type` is a `WebhookEventType`, and
 - Event types newer than this SDK are acknowledged, so a platform release never
   causes failed deliveries; there `event.type` is a plain string. Observe them
   with `@fs.on_unknown`.
-- The signing secrets are read from the platform with your secret key and
-  rotated automatically.
+- There is no webhook secret to store or rotate: a delivery's signature is
+  checked against the secret key you already have.
+- A delivery that is refused never reaches a handler. Register `@fs.on_rejected`
+  to log or count refusals: it receives a `WebhookRejection` with the `reason`
+  that was answered and a `detail` that says exactly what was wrong. An observer
+  never changes the answer, even when it raises.
 
 ### Handling a delivery once
 
@@ -397,7 +410,8 @@ fs = Client(webhook_store=RedisWebhooks(redis_client))
 ```
 
 Both methods may be coroutines. A store that raises answers the delivery with
-`503`, so the platform sends it again.
+`503`, so the platform sends it again. Observe acknowledged repeats with
+`@fs.on_duplicate`.
 
 ### Receiving webhooks somewhere else
 
@@ -407,15 +421,37 @@ To receive webhooks on an endpoint of your own, check a delivery yourself:
 from farthershore_backend import WebhookVerificationError, verify_webhook
 
 try:
-    delivery = verify_webhook(raw_body, headers, [signing_secret])
+    delivery = verify_webhook(raw_body, headers, secret_key)
 except WebhookVerificationError as error:
     ...  # answer 401; error.reason is a WebhookVerificationReason
 ```
+
+It takes the same secret key as the client. The result says which business,
+environment and event type the delivery is for; comparing those with your own
+is up to you. `error.detail` says exactly what was wrong, for your logs.
 
 ## Frameworks
 
 Every integration takes the client you created; none creates one for you.
 Create one `Client` per process and pass it everywhere.
+
+Three rules hold in every framework:
+
+- **The SDK's middleware is outermost.** It refuses a request before any other
+  middleware has read it, and it removes the platform's headers, so nothing
+  further in can take a caller's identity from a header. Each framework orders
+  its middleware its own way; each section below says where to put it.
+- **Nothing reads the body before it.** A body that middleware in front
+  already read is refused with `400 raw_body_unavailable`: under WSGI when the
+  request declares its length, in Django when the request's stream was read,
+  and under ASGI when nothing of the body is left to receive. A body sent
+  with no `Content-Length` and read in front of the SDK under WSGI cannot be
+  told from a request with no body, so the SDK verifies an empty one.
+- **A refusal has one shape.** A request the SDK refuses, and a
+  `FartherShoreError` that `require_principal` or a permission helper raises in
+  your handler, is answered with the error's status and `{"error": "<code>"}`.
+- **A failed request is not billed.** Usage a handler reported before it failed
+  with an unhandled exception is dropped: the caller got a `500`, not a result.
 
 ### FastAPI
 
@@ -445,11 +481,17 @@ def status(ctx: Verified): ...  # works with or without a caller
 is a dependency that resolves to the `CallerContext`, so it also works as a
 parameter: `caller: Annotated[CallerContext, Depends(requires("reports:delete"))]`.
 Request bodies, validation and `422` responses work as they do without the SDK.
+The dependencies are coroutines, so FastAPI runs them on the event loop with no
+hop to a worker thread.
+
+Starlette and FastAPI run the middleware added **last** first. Call
+`app.add_middleware(FartherShoreMiddleware, client=fs)` after every other
+`add_middleware`, so that it is outermost.
 
 ### ASGI and Starlette
 
-`FartherShoreMiddleware` is a plain ASGI middleware. It works with Starlette,
-Litestar, Quart and any other ASGI framework.
+`FartherShoreMiddleware` is a plain ASGI middleware. In Starlette, list it first
+in `middleware=[...]`, which makes it outermost.
 
 ```python
 from starlette.applications import Starlette
@@ -474,8 +516,102 @@ app = Starlette(
 )
 ```
 
-`get_context` takes a request or a raw ASGI scope. A WebSocket handshake is
-verified the same way as a request.
+`get_context` takes a request or a raw ASGI scope.
+
+A WebSocket handshake is verified the same way as a request. A refused
+handshake is answered with the usual status and `{"error": "<code>"}` where the
+server supports answering a handshake over HTTP (uvicorn and hypercorn do);
+elsewhere the connection is closed with code 1008, which the caller sees as a
+`403`.
+
+An app with no middleware list of its own is wrapped instead:
+`app = FartherShoreMiddleware(app, client=fs)`. Do not wrap a Starlette or
+FastAPI app this way if you can add the middleware: their own error handling
+then sits inside the SDK's, and answers an error your handler raised before the
+SDK sees it. If you must, register the SDK's handler so that a refusal still
+has its shape:
+
+```python
+from farthershore_backend import FartherShoreError
+from farthershore_backend.asgi import refuse
+
+app.add_exception_handler(FartherShoreError, refuse)
+```
+
+The gateway signs the request path exactly as it sent it. uvicorn, hypercorn,
+daphne and granian hand that path to the SDK as the ASGI `raw_path`. An adapter
+that provides only the decoded path cannot verify a path that contains an
+encoded slash (`%2F`); Mangum, on AWS Lambda, is one. See
+[Serverless](#serverless).
+
+### Litestar
+
+Litestar runs its own middleware only for a route it matched, and answers
+every exception itself. So wrap the app, and add the plugin, which makes
+Litestar answer the SDK's errors in their own shape:
+
+```python
+from litestar import Litestar, Request, get
+
+from farthershore_backend import Client, require_principal
+from farthershore_backend.litestar import (
+    FartherShore,
+    FartherShoreMiddleware,
+    get_context,
+    requires,
+)
+
+fs = Client()
+
+
+@get("/v1/me")
+async def me(request: Request) -> dict[str, str]:
+    caller = require_principal(get_context(request))
+    return {"org": caller.principal.org_id}
+
+
+@get("/v1/reports", guards=[requires("reports:read")])
+async def list_reports() -> list[str]:
+    return []
+
+
+litestar = Litestar([me, list_reports], plugins=[FartherShore()])
+app = FartherShoreMiddleware(litestar, client=fs)
+```
+
+Serve `app`. `requires(permission)` is a Litestar guard. Litestar refuses bodies
+over `request_max_body_size` (10 MB by default, just under the platform's
+10 MiB ceiling).
+
+### Quart
+
+```python
+from quart import Quart, jsonify
+
+from farthershore_backend import Client, Usage, require_principal
+from farthershore_backend.quart import FartherShore, get_context, requires
+
+fs = Client()
+app = Quart(__name__)
+FartherShore(app, client=fs)
+
+
+@app.post("/v1/widgets")
+async def create_widget():
+    caller = require_principal(get_context(), permission="widgets:write")
+    caller.report(Usage(meter="widgets", values={"created": 1}))
+    return jsonify(org=caller.principal.org_id)
+
+
+@app.get("/v1/reports")
+@requires("reports:read")
+async def list_reports():
+    return jsonify(reports=[])
+```
+
+The extension wraps `app.asgi_app`, so it is outside everything Quart runs.
+With an application factory, create `FartherShore(client=fs)` once and call
+`init_app(app)`. Put `@requires` under the route decorator.
 
 ### Flask
 
@@ -497,7 +633,21 @@ def create_widget():
 ```
 
 With an application factory, create `FartherShore(client=fs)` once and call
-`init_app(app)`. Flask's request parsing works as usual.
+`init_app(app)`. Flask's request parsing works as usual. The extension wraps
+`app.wsgi_app`; if you wrap it yourself as well (`ProxyFix`, for example), call
+`FartherShore` last so that it stays outermost.
+
+`requires(permission)` guards one view. Put it under the route decorator:
+
+```python
+from farthershore_backend.flask import requires
+
+
+@app.get("/v1/reports")
+@requires("reports:read")
+def list_reports():
+    return jsonify(reports=[])
+```
 
 ### Django
 
@@ -528,14 +678,85 @@ def create_widget(request):
     return JsonResponse({"org": caller.principal.org_id})
 ```
 
+`requires(permission)` guards one view, sync or async:
+
+```python
+from farthershore_backend.django import requires
+
+
+@requires("reports:read")
+def list_reports(request):
+    return JsonResponse({"reports": []})
+```
+
 The middleware works under WSGI and ASGI, with sync and async views. Without a
 `FARTHERSHORE_CLIENT` setting it raises `ConfigurationError` at startup.
+
+Creating a client needs the secret key, and Django imports your settings for
+commands that have none: `collectstatic` in an image build, `makemigrations`
+in CI. Name a function instead, and the client is created when Django loads
+its middleware, which those commands never do:
+
+```python
+# settings.py
+FARTHERSHORE_CLIENT = "myproject.farthershore.client"
+```
+
+```python
+# myproject/farthershore.py
+from functools import cache
+
+from farthershore_backend import Client
+
+
+@cache
+def client() -> Client:
+    return Client()
+```
+
+The setting takes a client, a function that returns one, or the dotted path of
+either. Call the same `client()` wherever else you need it.
 
 - Requests from the gateway carry no CSRF token. Mark API views
   `@csrf_exempt`, or leave `CsrfViewMiddleware` out of an API-only project.
 - Django refuses bodies larger than `DATA_UPLOAD_MAX_MEMORY_SIZE` (2.5 MB by
   default). Raise it if your API accepts larger JSON bodies; the platform's
   ceiling is 10 MiB.
+- Under WSGI, Django itself reads an upload sent without a `Content-Length`
+  (chunked) as empty. Serve chunked file uploads under ASGI.
+
+#### Django REST Framework
+
+The middleware has verified the request before any view runs. Two small classes
+give Django REST Framework its own names for the result
+(`pip install "farthershore-backend[drf]"`):
+
+```python
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from farthershore_backend import Usage
+from farthershore_backend.drf import FartherShoreAuthentication, requires
+
+
+class Widgets(APIView):
+    authentication_classes = (FartherShoreAuthentication,)
+    permission_classes = (requires("widgets:write"),)
+
+    def post(self, request):
+        request.auth.report(Usage(meter="widgets", values={"created": 1}))
+        return Response({"org": request.auth.principal.org_id})
+```
+
+- `request.auth` is the verified `Context`. `request.user` stands for the
+  caller and holds its `principal`; it is not a Django user, because the caller
+  is your customer's member or service account, not a row in your database.
+- `requires()` with no permission requires any caller. Its refusals are the
+  SDK's (`401 principal_required`, `403 permission_denied`), in the usual shape.
+- Set both as project defaults with `DEFAULT_AUTHENTICATION_CLASSES` and
+  `DEFAULT_PERMISSION_CLASSES`. Leave `SessionAuthentication` out: it enforces
+  CSRF, and a request from the gateway carries no token.
+- Parsers, serializers, throttles and viewsets work as usual.
 
 ### WSGI
 
@@ -563,6 +784,95 @@ waitress and Werkzeug hand that path to the SDK. A server that provides only
 the decoded path (the standard library's `wsgiref`) cannot verify a path that
 contains an encoded slash (`%2F`).
 
+The middleware hands a server's own file wrapper (`wsgi.file_wrapper`) back
+untouched, so the server can still send the file itself, and a body with a
+known length keeps it. A framework that answers an unhandled exception inside
+the app never lets a wrapper see it: call
+`farthershore_backend.wsgi.abandon(environ)` from its error hook to drop the
+usage that request reported. The Flask and Django integrations do.
+
+### aiohttp
+
+aiohttp is neither ASGI nor WSGI, so it has no integration module. This
+middleware is the whole of one:
+
+```python
+from aiohttp import web
+
+from farthershore_backend import Client, FartherShoreError, IncomingRequest, adapter
+
+fs = Client()
+CONTEXT = "farthershore"
+RESPONSE = "farthershore.response"
+
+
+def refusal(error):
+    status, body = adapter.refusal(error)
+    return web.Response(status=status, body=body, content_type="application/json")
+
+
+@web.middleware
+async def farthershore(request, handler):
+    headers = {name.lower(): value for name, value in request.headers.items()}
+    body = await request.read()  # aiohttp keeps it: a handler can read it again
+    # The target exactly as sent. aiohttp's parsed URL re-encodes it.
+    path, _, query = request.raw_path.partition("?")
+    if fs.public_path(path) == adapter.WEBHOOK_PATH:
+        answer = await fs.handle_webhook_async(request.method, headers, body)
+        return web.json_response(answer.body, status=answer.status, headers=answer.headers)
+    state = adapter.ResponseState()
+    try:
+        context = await fs.verify_request_async(
+            IncomingRequest(
+                method=request.method,
+                path=path,
+                raw_query=query,
+                headers=headers,
+                body=body,
+                response=state,
+            )
+        )
+    except FartherShoreError as error:
+        return refusal(error)
+    request[CONTEXT], request[RESPONSE] = context, state
+    try:
+        response = await handler(request)
+    except FartherShoreError as error:
+        adapter.abandon(state, context)
+        if not adapter.answers(error):
+            raise
+        return refusal(error)
+    except web.HTTPException as answer:
+        # aiohttp raises its own responses. A 404 is an answer; a 500 is not.
+        if answer.status >= 500:
+            adapter.abandon(state, context)
+        else:
+            context.finish()
+        raise
+    except BaseException:
+        adapter.abandon(state, context)
+        raise
+    context.finish()
+    return response
+
+
+async def add_usage(request, response):
+    state = request.get(RESPONSE)
+    if state is not None:
+        response.headers.update(state.start())
+
+
+app = web.Application(middlewares=[farthershore], client_max_size=10 * 1024 * 1024)
+app.on_response_prepare.append(add_usage)
+```
+
+In a handler, `require_principal(request["farthershore"])` gives the caller.
+List the middleware first. Two things differ from the built-in integrations:
+the platform's `x-fs-*` request headers stay visible to your handlers (never
+read identity from them; read the context), and `client_max_size` must be
+raised from aiohttp's 1 MiB default to accept bodies up to the platform's
+10 MiB ceiling.
+
 ### Other frameworks
 
 Everything the integrations do is available directly. Build an
@@ -589,51 +899,91 @@ except FartherShoreError as error:
     status, body = error.to_response()  # for example 401 and {"error": ...}
 ```
 
+Before you read a body, call `fs.check_signature()` (or
+`check_signature_async()`) with the same request, its `body` still unset. It
+proves the signature from the headers alone, so nothing is buffered for a
+sender without a valid one. Pass what it returns as `proof` when you verify
+and the signature is not checked twice.
+
 ## Configuration
 
 Every option is a keyword argument in code. **Only the secret key comes from
 the environment**, and only when you do not pass `secret_key`.
 
-| Argument          | Type                            | Default                        | Purpose                                                   |
-| ----------------- | ------------------------------- | ------------------------------ | --------------------------------------------------------- |
-| `secret_key`      | `str`                           | the `FS_SECRET_KEY` variable   | Your backend's secret key.                                |
-| `api_url`         | `str`                           | `DEFAULT_API_URL`              | The Farther Shore API. Change it only for non-production. |
-| `environments`    | `Iterable[EnvironmentSelector]` | every one the key serves       | The environments this client serves.                      |
-| `nonce_store`     | `NonceStore`                    | in memory, this process        | Where accepted request ids are remembered.                |
-| `webhook_secrets` | `Sequence[str]`                 | read from the platform         | Signing secrets for platform webhooks.                    |
-| `webhook_store`   | `WebhookStore`                  | none                           | Where handled webhook deliveries are remembered.          |
-| `instance_id`     | `str`                           | none                           | Names this process, such as a pod name, in its health.    |
-| `logger`          | `logging.Logger`                | the `farthershore_backend` one | Where warnings go.                                        |
-| `http_client`     | `HTTPClient`                    | the standard library, pooled   | The function the SDK calls the Farther Shore API with.    |
+| Argument        | Type                           | Default                        | Purpose                                                                         |
+| --------------- | ------------------------------ | ------------------------------ | ------------------------------------------------------------------------------- |
+| `secret_key`    | `str`                          | the `FS_SECRET_KEY` variable   | Your backend's secret key.                                                      |
+| `api_url`       | `str`                          | `DEFAULT_API_URL`              | The Farther Shore API. Change it only for non-production.                       |
+| `backend`       | `str`                          | the one the key is for         | The slug or id of the one backend this process is.                              |
+| `environment`   | `EnvironmentSelector` or `str` | every one the key serves       | The one environment this process serves.                                        |
+| `base_path`     | `str`                          | none                           | The path of this backend's origin, such as `/api`, when your host passes it on. |
+| `nonce_store`   | `NonceStore`                   | in memory, this process        | Where accepted request ids are remembered.                                      |
+| `webhook_store` | `WebhookStore`                 | none                           | Where handled webhook deliveries are remembered.                                |
+| `instance_id`   | `str`                          | none                           | Names this process, such as a pod name, in its health.                          |
+| `logger`        | `logging.Logger`               | the `farthershore_backend` one | Where warnings go.                                                              |
+| `http_client`   | `HTTPClient`                   | the standard library, pooled   | The function the SDK calls the Farther Shore API with.                          |
+| `trusted_roots` | `Sequence[PlatformRoot]`       | `PINNED_PLATFORM_ROOTS`        | Whose signatures are trusted. Only tests change it.                             |
 
 An option the client cannot honour raises `ConfigurationError` when the client
 is created. A missing or malformed secret key raises `FartherShoreError` with
 `missing_token` or `invalid_token`.
 
 The SDK logs through the standard `logging` module. It never prints and never
-configures logging. The default HTTP client does not read proxy settings from
+configures logging. It warns when a request is refused, with the error code and
+an explanation but no header, key or body, and when usage could not be
+delivered. It logs an error, with the delivery id and event type, when one of
+your webhook handlers or your webhook store fails. The default HTTP client does not read proxy settings from
 the environment; to route the SDK's calls through a proxy or a client you
 already use, pass `http_client`: a function from `HTTPRequest` to
 `HTTPResponse`.
+
+`base_path` is written as it appears in the URL, percent-encoded: `/caf%C3%A9`,
+not `/café`. Leave it out when your host removes the prefix, with one exception:
+`uvicorn --root-path /api` puts the prefix back, so set `base_path="/api"` too.
+
+### When the platform is down
+
+Requests are verified without calling the platform. The client only refreshes
+its configuration now and then. When that fails, requests go on with the
+configuration it has for five more minutes: a request waits up to 2 seconds
+for the refresh, and the next try comes 30 seconds later. A request that cannot
+be served without a load, because there is no configuration yet or it names a
+route or environment the client does not know, waits up to 10 seconds and is then
+refused. If the platform rejects the secret key, every request is refused until
+it accepts the key again.
+
+The configuration loads on a short-lived background thread, so that a slow
+network cannot hold a request longer than that. A custom `http_client` is called
+on that thread.
 
 ### Environments
 
 By default a client serves every environment its secret key serves: one
 deployment handles production and every preview. When each environment has its
-own deployment, say which one it is, and a request or webhook for any other is
-refused with `environment_mismatch`:
+own deployment, say in code which backend and which environment it is:
 
 ```python
-from farthershore_backend import Client, EnvironmentSelector
+from farthershore_backend import Client, preview, production
 
-fs = Client(environments=[EnvironmentSelector.production()])
-fs = Client(environments=[EnvironmentSelector.preview("staging")])  # a slug or an id
-fs = Client(environments=[EnvironmentSelector.all_previews()])
+fs = Client(backend="api", environment=production())
+fs = Client(backend="api", environment=preview("staging"))  # its name, slug or id
 ```
 
-Selectors only narrow what the key serves, never widen it. A preview that does
-not exist yet matches nothing until it does. An empty list or a plain string in
-place of a selector raises `ConfigurationError`.
+Such a client is for exactly that one deployment. A request for another backend
+is refused with `route_mismatch`. A request or webhook for another environment,
+or for an environment that was since deleted and created again under the same
+name, is refused with `environment_mismatch`. `environment` also takes the name
+as a string, `"production"` or a preview's, which suits a value your own
+settings already hold. The SDK reads no variable but the secret key.
+
+`environment` without `backend` only narrows what the key serves; it never
+widens it. A preview name that fits two environments, because one preview's name
+is another's slug, selects neither: use the slug or id. `backend` always needs `environment`. A list, an empty name or a
+wildcard such as `"*"` raises `ConfigurationError`.
+
+A process stays the deployment it started as. If the platform's configuration
+ever comes back for another business, backend or environment, the SDK refuses it
+with `environment_mismatch` and never switches over.
 
 Every verified request says which environment it is for, on `ctx.environment`,
 and every webhook event on `event.environment`. The label comes from the signed
@@ -682,10 +1032,10 @@ FartherShoreError                    code, status, message
 
 `code` is an `ErrorCode`, the same in every Farther Shore backend SDK, and
 `status` is the HTTP status it is answered with, from `status_for_code`. The
-middleware answers an error that has a status with `{"error": "<code>"}`; an
-error without one propagates to your code. A `ReportError` carries `reason`
-and the platform's answer instead of a code, and a `WebhookVerificationError`
-carries a `WebhookVerificationReason`.
+middleware answers an error that has a status with `{"error": "<code>"}`, plus
+the string fields in `details`; an error without a status propagates to your
+code. A `ReportError` carries `reason` and the platform's answer instead of a
+code, and a `WebhookVerificationError` carries a `WebhookVerificationReason`.
 
 Branch on the code with its enum member:
 
@@ -703,13 +1053,13 @@ except FartherShoreError as error:
 | ----------------------------- | ------ | ---------------------------------------------------------------------------- |
 | `missing_signature`           | 401    | The request did not come through the gateway.                                |
 | `malformed_signature`         | 401    | A required platform header is missing or unreadable.                         |
-| `unknown_key_id`              | 401    | The signing key is not one the platform publishes.                           |
-| `jwks_unavailable`            | 401    | The configuration or the gateway's keys could not be loaded.                 |
-| `bad_signature`               | 401    | The signature does not match the request.                                    |
+| `unknown_key_id`              | 401    | The request was signed for another secret key than this backend's.           |
+| `jwks_unavailable`            | 401    | The configuration could not be loaded.                                       |
+| `bad_signature`               | 401    | The signature or its certificate does not match the request.                 |
 | `body_hash_mismatch`          | 401    | The body is not the one that was signed, or could not be read.               |
 | `route_mismatch`              | 401    | The request was signed for another business or backend.                      |
-| `clock_skew`                  | 401    | The request is just outside the replay window. Check the host's clock.       |
-| `expired_signature`           | 401    | The request is older than the replay window.                                 |
+| `clock_skew`                  | 401    | Not used by this version.                                                    |
+| `expired_signature`           | 401    | The request is over a minute old, or its certificate has expired.            |
 | `replayed_nonce`              | 401    | This exact request was already accepted once.                                |
 | `body_too_large`              | 413    | The body is larger than 10 MiB.                                              |
 | `environment_mismatch`        | 401    | The request is for an environment this client does not serve.                |
@@ -725,11 +1075,11 @@ except FartherShoreError as error:
 | `permission_denied`           | 403    | The caller lacks a required permission.                                      |
 | `invalid_json`                | 400    | A body that must be JSON is not.                                             |
 | `internal_error`              | 500    | An unexpected failure.                                                       |
-| `webhook_secrets_unavailable` | 503    | The webhook signing secrets could not be loaded.                             |
-| `webhook_secret_missing`      | 503    | No webhook signing secret is available for this key.                         |
+| `webhook_secrets_unavailable` | 503    | Not used by this version.                                                    |
+| `webhook_secret_missing`      | 503    | Not used by this version.                                                    |
 | `method_not_allowed`          | 405    | A webhook delivery used a method other than `POST`.                          |
 | `payload_too_large`           | 413    | A webhook body is larger than the limit.                                     |
-| `raw_body_unavailable`        | 400    | A webhook body could not be read.                                            |
+| `raw_body_unavailable`        | 400    | The request or webhook body was read before the SDK saw it.                  |
 | `invalid_envelope`            | 400    | A webhook body is not a well-formed platform event.                          |
 | `business_mismatch`           | 401    | A webhook is for another business.                                           |
 | `store_unavailable`           | 503    | Your `WebhookStore` raised; the platform retries.                            |
@@ -741,18 +1091,29 @@ except FartherShoreError as error:
 | `invalid_background_usage`    | none   | A background usage field is missing or malformed.                            |
 | `invalid_configuration`       | none   | `ConfigurationError`: a client option cannot be honoured.                    |
 
+A refused signature may say more in `error.details["reason"]`, which is a
+`SignatureRefusalReason` and is also in the response body, as in
+`{"error": "unknown_key_id", "reason": "key_not_authorized"}`:
+
+| Reason                  | With                | What to do                                                                  |
+| ----------------------- | ------------------- | --------------------------------------------------------------------------- |
+| `key_not_authorized`    | `unknown_key_id`    | Check that `FS_SECRET_KEY` is this backend's current key.                   |
+| `unknown_platform_root` | `bad_signature`     | Upgrade this package: the platform now signs under a root it does not know. |
+| `certificate_expired`   | `expired_signature` | Check the host's clock.                                                     |
+| `certificate_invalid`   | `bad_signature`     | Nothing: the request did not come from the platform.                        |
+
 Every other fixed value is a typed `str` enum too: it compares equal to,
 prints as and serializes as its wire string. `SubjectKind`, `MemberVia`,
 `CredentialKind`, `EnvironmentKind`, `Transport`, `ReplayMode`,
-`WebhookEventType`, `WebhookClaimState`, `WebhookVerificationReason` and
-`WebhookOutcome`. Your own data stays a string: meter and measure names,
-permissions, preview slugs.
+`WebhookEventType`, `WebhookClaimState`, `WebhookVerificationReason`,
+`SignatureRefusalReason` and `WebhookOutcome`. Your own data stays a string:
+meter and measure names, permissions, preview slugs.
 
 ## Testing
 
 `farthershore_backend.testing` stands in for Farther Shore, so your tests need
-no network and no real key. It signs requests the way the gateway does and
-shows you the usage your handlers reported.
+no network and no real key. It signs requests and webhooks the way the platform
+does, under a root of its own, and shows you the usage your handlers reported.
 
 ```python
 from farthershore_backend.testing import FakePlatform, member
@@ -777,13 +1138,20 @@ def test_create_widget():
   test client. Sign as a service account with `service(...)`, or with no
   caller by leaving `caller` out.
 - `platform.client(**options)` builds a `Client` wired to the fake platform;
-  it takes the same options as `Client`.
+  it takes the same options as `Client` and trusts the fake platform's root. A
+  client you build yourself needs `trusted_roots=platform.trusted_roots`.
 - `platform.reports` holds usage delivered after a response started.
 - `platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, data)` builds a
   signed webhook delivery.
 - `platform.preview("staging")` and `platform.production` sign for an
   environment; `platform.serve_only(...)` narrows the key, to test that other
   environments are refused.
+- To test a client with an exact target, set `platform.backend_slug` to the
+  `backend` your app passes. `sign(environment_epoch=2)` signs for an
+  environment that was deleted and created again.
+- `sign(key_ids=[...])` and `sign_webhook(..., key_ids=[...])` sign for another
+  secret key, and `sign(backend_id=...)` for another backend, to test that your
+  app refuses them.
 - To test a server running in another process, give both sides
   `FakePlatform(signing_seed=...)` with the same seed.
 
@@ -795,7 +1163,7 @@ One client serves blocking and `async` code, and is safe to share across every
 thread and task in a process. Create it once, at startup, and pass it to the
 middleware. Creating it makes no network call: it loads its configuration on
 the first request, and once loaded, verifying a request makes no network call
-(about 60 microseconds). Bodies over 256 KiB are hashed in a worker thread, and
+(about 130 microseconds). Bodies over 256 KiB are hashed in a worker thread, and
 every call to the platform runs off the event loop.
 
 Methods that may call the platform come in two forms; the middleware picks the
@@ -805,6 +1173,7 @@ right one:
 | --------------------- | --------------------------------- |
 | `fs.ready()`          | `await fs.ready_async()`          |
 | `fs.close()`          | `await fs.close_async()`          |
+| `fs.flush()`          | `await fs.flush_async()`          |
 | `fs.verify_request()` | `await fs.verify_request_async()` |
 | `ctx.report()`        | `await ctx.report_async()`        |
 | `meter.end()`         | `await meter.end_async()`         |
@@ -822,12 +1191,12 @@ loads its own configuration. With a server that forks after loading the app
 Any replica can serve any request. Two things are kept per process unless you
 share them.
 
-**Replay protection.** A signed request is valid for about five minutes. Each
+**Replay protection.** A signed request is valid for about a minute. Each
 process remembers the request ids it has accepted, in memory, which stops a
 replay against the same process. With several processes, a captured request
 can be accepted once by each of them. To accept it once in total, share the
-store and keep each id for at least **605 seconds** (twice the window, plus the
-clock difference the SDK allows):
+store and keep each id for at least **70 seconds** (the 60-second window, plus
+the 5 seconds of clock difference the SDK allows on either side):
 
 ```python
 class RedisNonces:
@@ -835,7 +1204,7 @@ class RedisNonces:
         self.redis = redis
 
     def check_and_remember(self, request_id: str) -> bool:
-        stored = self.redis.set(f"fs:nonce:{request_id}", 1, nx=True, ex=605)
+        stored = self.redis.set(f"fs:nonce:{request_id}", 1, nx=True, ex=70)
         return not stored
 
 
@@ -853,6 +1222,11 @@ Name each process with `instance_id`, such as the pod name, to tell replicas
 apart in the health they report.
 
 ### Startup, readiness and shutdown
+
+Every app does the same three things, wherever its framework puts them: call
+`ready()` once the process serves requests, answer a readiness probe from
+`is_ready`, and call `close()` after the server has stopped accepting requests.
+In FastAPI and Starlette that is the lifespan:
 
 ```python
 from contextlib import asynccontextmanager
@@ -877,9 +1251,11 @@ def readyz(response: Response):
 
 - `fs.ready()` loads the configuration, so a bad secret key fails fast, and
   tells the platform this process is ready. Given the routes your app serves,
-  it also compares them with the routes your business declares and reports a
-  difference; that never stops your app from starting. `routes(app)` lists
-  them for FastAPI, Starlette and Flask; elsewhere pass `(method, path)` pairs.
+  it also compares them with the routes your business declares. The platform
+  records a difference and does nothing else with it, so log the `in_sync` of
+  the result; it never stops your app from starting. `routes(app)` lists the
+  routes for FastAPI, Starlette and Flask, those of included routers and mounted
+  apps too; elsewhere pass `(method, path)` pairs.
 - `fs.is_ready` says whether the configuration is loaded, with no network
   call. Serve it from a readiness endpoint, and keep liveness separate.
 - `fs.close()` waits for usage still being delivered (30 seconds by default),
@@ -891,12 +1267,84 @@ def readyz(response: Response):
 - `fs.health()` and `fs.replay_protection` describe the client for a log line
   or a smoke test.
 
+An ASGI lifespan belongs to the app the server runs. Starlette, FastAPI,
+Litestar and Quart apps keep theirs when the SDK wraps them: the middleware
+passes lifespan events through. Litestar takes `on_startup=[...]` and
+`on_shutdown=[...]`; Quart has `@app.before_serving` and `@app.after_serving`.
+
+Flask and Django have no lifespan. Under gunicorn, use the server's hooks in
+`gunicorn.conf.py`, which run in each worker, after the fork:
+
+```python
+from myproject.farthershore import client
+
+
+def post_worker_init(worker):
+    client().ready()
+
+
+def worker_exit(server, worker):
+    client().close()
+```
+
+Under any other WSGI server, call `ready()` where the app is created, and
+register the close for when the process exits:
+
+```python
+import atexit
+
+fs.ready()
+atexit.register(fs.close)
+```
+
+`ready()` makes a network call. Not at import time in a server that forks
+after loading the app (gunicorn `--preload`, uWSGI without `lazy-apps`): there,
+use the server's per-worker hook.
+
+### Serverless
+
+A host that freezes the process between requests (AWS Lambda, and anything
+else that scales to zero) breaks one assumption: that work started during a
+request can finish after it. Usage sent in the response's headers is not
+affected. Usage delivered after the response has started is: streamed usage,
+a late `report`, and background usage are delivered by a background thread,
+and a frozen process delivers nothing.
+
+`fs.flush()` waits for those deliveries and leaves the client open. Call it
+before the handler returns:
+
+```python
+from mangum import Mangum
+
+asgi = Mangum(app, lifespan="off")
+
+
+def handler(event, context):
+    response = asgi(event, context)
+    fs.flush()
+    return response
+```
+
+- `flush(timeout=30.0)` returns `False` if deliveries were still in flight when
+  the timeout passed; they continue when the process next runs. Keep the
+  timeout under what is left of the function's own.
+- Do not call `close()` per request: a closed client reports the process as
+  stopping.
+- Every instance starts with an empty memory, so share the replay store (see
+  [Replicas and replay protection](#replicas-and-replay-protection)), and
+  expect the first request of a cold start to load the configuration.
+- Mangum gives the app the decoded path only. A request whose path contains an
+  encoded slash (`%2F`) cannot be verified there and is refused with
+  `bad_signature`; every other path, encoded or not, verifies.
+- A streamed response needs a host that streams. Behind a buffering one the
+  response arrives whole, and its usage is still delivered by `flush()`.
+
 ## Versioning and support
 
 This package follows [semantic versioning](https://semver.org). While it is
 below `1.0.0`, a minor release may include breaking changes; each is listed in
 the [changelog](CHANGELOG.md). Fixes go to the newest minor release only. The
-package supports Python 3.10 and every newer release; raising the minimum is a
+package supports Python 3.11 and every newer release; raising the minimum is a
 minor release. The error codes and value sets are shared with the TypeScript,
 Go and Rust SDKs and change in all four together.
 

@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from farthershore_backend import Client, HTTPRequest, HTTPResponse, IncomingRequest
+from farthershore_backend import Client, HTTPRequest, HTTPResponse, IncomingRequest, _wire
 from farthershore_backend.testing import Caller, FakePlatform, member
 
 DATA = Path(__file__).parent / "data"
@@ -16,6 +17,10 @@ DATA = Path(__file__).parent / "data"
 
 def load(name: str) -> Any:
     return json.loads((DATA / name).read_text())
+
+
+def public_key(encoded: str) -> Ed25519PublicKey:
+    return Ed25519PublicKey.from_public_bytes(_wire.decode_base64url(encoded))
 
 
 class Clock:
@@ -29,6 +34,16 @@ class Clock:
         self.now += seconds
 
 
+def _changed(body: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
+    """Merge changes into a platform answer. ``...`` removes a key."""
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(body.get(key), dict):
+            body[key] = _changed(dict(body[key]), value)
+        else:
+            body[key] = value
+    return {key: value for key, value in body.items() if value is not ...}
+
+
 class Platform(FakePlatform):
     """A fake platform whose configuration and failures a test can change."""
 
@@ -37,17 +52,19 @@ class Platform(FakePlatform):
         self.calls: list[str] = []
         self.bodies: dict[str, list[Any]] = {}
         self.overrides: dict[str, Any] = {}
+        # Applied to the answer for an exact target, after it was narrowed.
+        self.overrides_exact: dict[str, Any] = {}
         self.fail: dict[str, HTTPResponse | Exception] = {}
-        self.secrets_body: dict[str, Any] | None = None
 
     def _bootstrap(self) -> dict[str, Any]:
-        body = super()._bootstrap()
-        for key, value in self.overrides.items():
-            if isinstance(value, dict) and isinstance(body.get(key), dict):
-                body[key] = {**body[key], **value}
-            else:
-                body[key] = value
-        return {key: value for key, value in body.items() if value is not ...}
+        return _changed(super()._bootstrap(), self.overrides)
+
+    def _answer_bootstrap(self, body: bytes) -> HTTPResponse:
+        answer = super()._answer_bootstrap(body)
+        if not self.overrides_exact:
+            return answer
+        changed = _changed(json.loads(answer.body), self.overrides_exact)
+        return HTTPResponse(status=answer.status, body=json.dumps(changed).encode())
 
     def client(self, **options: Any) -> Client:
         """Like FakePlatform.client, and takes a test clock as ``_now`` and ``_sleep``."""
@@ -59,6 +76,7 @@ class Platform(FakePlatform):
             "secret_key": self.secret_key,
             "api_url": self.url,
             "http_client": self.transport,
+            "trusted_roots": self.trusted_roots,
         }
         settings.update(options)
         return Client._with_clock(now=now or time.time, sleep=sleep or time.sleep, **settings)
@@ -73,8 +91,6 @@ class Platform(FakePlatform):
             raise failure
         if failure is not None:
             return failure
-        if path == "/v1/runtime/webhook-secrets" and self.secrets_body is not None:
-            return HTTPResponse(status=200, body=json.dumps(self.secrets_body).encode())
         return super().transport(request)
 
     def count(self, path: str) -> int:

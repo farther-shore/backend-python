@@ -33,6 +33,12 @@ class Context:
             applied.
         signed_at: When the gateway signed the request.
         body_hash: The SHA-256 of the request body, as signed.
+        environment_epoch: The version of the environment the gateway served
+            the request under. It changes when an environment is deleted and
+            created again.
+        report_url: Where usage for this customer is reported. Save it with
+            work that outlives the request, for
+            :meth:`Client.report_background_usage`.
         principal: The verified caller, or ``None`` when the request carried
             none. :func:`require_principal` refuses such a request and
             returns a :class:`CallerContext`, whose principal is never
@@ -51,11 +57,13 @@ class Context:
         "_body_hash",
         "_business_id",
         "_environment",
+        "_environment_epoch",
         "_meter",
         "_meter_lock",
         "_on_stream_warning",
         "_policy_version",
         "_principal",
+        "_report_url",
         "_reporter",
         "_request_id",
         "_route_id",
@@ -76,6 +84,8 @@ class Context:
         policy_version: str,
         signed_at: datetime,
         body_hash: str,
+        environment_epoch: int,
+        report_url: str,
         principal: Principal | None,
         signed_context: SignedContext | None,
         reporter: Reporter,
@@ -91,6 +101,8 @@ class Context:
         self._policy_version = policy_version
         self._signed_at = signed_at
         self._body_hash = body_hash
+        self._environment_epoch = environment_epoch
+        self._report_url = report_url
         self._principal = principal
         self._signed_context = signed_context
         self._reporter = reporter
@@ -139,6 +151,16 @@ class Context:
     def body_hash(self) -> str:
         """The SHA-256 of the request body, as signed."""
         return self._body_hash
+
+    @property
+    def environment_epoch(self) -> int:
+        """The version of the environment the gateway served the request under."""
+        return self._environment_epoch
+
+    @property
+    def report_url(self) -> str:
+        """Where usage for this customer is reported, for work that outlives the request."""
+        return self._report_url
 
     @property
     def principal(self) -> Principal | None:

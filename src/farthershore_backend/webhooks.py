@@ -30,7 +30,7 @@ from ._vocabulary import (
 )
 from ._webhook_events import WebhookEvent
 from ._webhook_signing import WebhookDelivery, verify_webhook
-from ._webhook_store import WebhookClaim, WebhookResponse, WebhookStore
+from ._webhook_store import WebhookClaim, WebhookRejection, WebhookResponse, WebhookStore
 
 __all__ = [
     "BalanceData",
@@ -49,6 +49,7 @@ __all__ = [
     "WebhookEvent",
     "WebhookEventType",
     "WebhookOutcome",
+    "WebhookRejection",
     "WebhookResponse",
     "WebhookStore",
     "WebhookTestData",

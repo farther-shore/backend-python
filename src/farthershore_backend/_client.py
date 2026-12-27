@@ -3,37 +3,32 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import TracebackType
 from typing import Any
 
-from . import _names, _verify
+from . import _names, _signing, _verify
 from ._background_usage import BackgroundUsageReports
+from ._base_path import check_base_path, without_base_path
 from ._claims import principal_from_context
 from ._context import CallerContext, Context
 from ._delivery import PostStreamDelivery
-from ._environments import EnvironmentSelector
+from ._environments import EnvironmentSelector, check_backend, selector_from
 from ._errors import FartherShoreError
 from ._handlers import WebhookHandlers
 from ._http import HTTPClient, HTTPRequest, PooledTransport
 from ._nonce import AsyncNonceStore, MemoryNonceStore, NonceStore, RefreshLimiter
 from ._options import check_options
-from ._platform import (
-    BOOTSTRAP_PATH,
-    BootstrapClient,
-    Config,
-    JWKSClient,
-    WouldBlock,
-)
+from ._platform import BOOTSTRAP_PATH, BootstrapClient, Config, WouldBlock
 from ._routes import ReconcileResult, reconcile
+from ._signature_checks import SignatureChecks
 from ._status import HealthReport, ReplayProtection
 from ._stream_meter import StreamMeter
 from ._usage import Measurement, Reporter, dumps
@@ -41,7 +36,7 @@ from ._verify import Checked, IncomingRequest
 from ._version import __version__
 from ._vocabulary import SECRET_KEY_ENV, ErrorCode, ReplayMode
 from ._warnings import _active_warning, _safe_warn, _WarningWork
-from ._webhook_store import WebhookResponse, WebhookStore
+from ._webhook_store import WebhookStore
 from ._webhooks import Authorization, Receiver
 
 DEFAULT_API_URL = "https://core.farthershore.com"
@@ -61,7 +56,7 @@ _NO_POST_STREAM = (
 )
 
 
-class Client(WebhookHandlers, BackgroundUsageReports):
+class Client(WebhookHandlers, BackgroundUsageReports, SignatureChecks):
     """Verifies requests and reports usage for one backend.
 
     Create one at startup and share it: it is safe to use from many threads
@@ -81,19 +76,31 @@ class Client(WebhookHandlers, BackgroundUsageReports):
         nonce_store: Where accepted request ids are remembered. The default
             is in memory, which protects a single process from replays. Use a
             shared store when running several replicas.
-        webhook_secrets: Signing secrets for platform webhooks. By default
-            they are read from the platform with the secret key.
+        backend: The slug or id of the one backend this process is. Pass it
+            with ``environment``. By default the secret key decides.
+        environment: The one environment this process serves:
+            :func:`production`, :func:`preview`, or its name as a string. It
+            can only narrow what the secret key serves, which is the default.
+        base_path: The path of this backend's origin, when it has one and your
+            host passes it on: ``"/api"`` for a backend bound at
+            ``https://example.com/api``. The gateway signs the path your
+            customer called, so the prefix is removed before a signature is
+            checked, a webhook recognised or routes compared. Write it as it
+            appears in the URL, percent-encoded: ``"/caf%C3%A9"``, not
+            ``"/café"``. Leave it out when your host already removes the
+            prefix. ``uvicorn --root-path /api`` puts the prefix back on the
+            path, so set it there even though your proxy removed it.
         webhook_store: Where handled webhook deliveries are remembered, so a
             repeat is acknowledged without running its handler again. By
             default nothing is remembered and every delivery runs its handler.
-        environments: Serve only these environments, built with
-            :class:`EnvironmentSelector`. It can only narrow what the secret
-            key serves, which is the default.
         instance_id: Names this process in the health status it reports.
         logger: Where the client writes warnings. Defaults to the
             ``farthershore_backend`` logger.
         http_client: The function that makes HTTP calls to the Farther Shore
             API. Defaults to the standard library's client with keep-alive.
+        trusted_roots: The platform roots whose signatures are trusted.
+            Defaults to :data:`PINNED_PLATFORM_ROOTS`. Only a test passes its
+            own, and :meth:`FakePlatform.client` does that for you.
 
     Raises:
         FartherShoreError: ``missing_token`` when there is no secret key,
@@ -107,23 +114,27 @@ class Client(WebhookHandlers, BackgroundUsageReports):
         secret_key: str | None = None,
         api_url: str = DEFAULT_API_URL,
         nonce_store: NonceStore | AsyncNonceStore | None = None,
-        webhook_secrets: Sequence[str] | None = None,
+        backend: str | None = None,
+        environment: EnvironmentSelector | str | None = None,
+        base_path: str | None = None,
         webhook_store: WebhookStore | None = None,
-        environments: Iterable[EnvironmentSelector] | None = None,
         instance_id: str | None = None,
         logger: logging.Logger | None = None,
         http_client: HTTPClient | None = None,
+        trusted_roots: Sequence[_signing.PlatformRoot] | None = None,
     ) -> None:
         self._setup(
             secret_key=secret_key,
             api_url=api_url,
             nonce_store=nonce_store,
-            webhook_secrets=webhook_secrets,
+            backend=backend,
+            environment=environment,
+            base_path=base_path,
             webhook_store=webhook_store,
-            environments=environments,
             instance_id=instance_id,
             logger=logger,
             http_client=http_client,
+            trusted_roots=trusted_roots,
             now=time.time,
             sleep=time.sleep,
         )
@@ -145,12 +156,14 @@ class Client(WebhookHandlers, BackgroundUsageReports):
         secret_key: str | None = None,
         api_url: str = DEFAULT_API_URL,
         nonce_store: NonceStore | AsyncNonceStore | None = None,
-        webhook_secrets: Sequence[str] | None = None,
+        backend: str | None = None,
+        environment: EnvironmentSelector | str | None = None,
+        base_path: str | None = None,
         webhook_store: WebhookStore | None = None,
-        environments: Iterable[EnvironmentSelector] | None = None,
         instance_id: str | None = None,
         logger: logging.Logger | None = None,
         http_client: HTTPClient | None = None,
+        trusted_roots: Sequence[_signing.PlatformRoot] | None = None,
     ) -> None:
         if secret_key is None:
             secret_key = os.environ.get(SECRET_KEY_ENV, "")
@@ -161,8 +174,16 @@ class Client(WebhookHandlers, BackgroundUsageReports):
             instance_id=instance_id,
             logger=logger,
             http_client=http_client,
+            trusted_roots=trusted_roots,
         )
+        selector = selector_from(environment)
+        backend = check_backend(backend, selector)
+        self._base_path = check_base_path(base_path)
         self._secret_key = secret_key
+        self._key_id = _signing.secret_key_id(secret_key)
+        if trusted_roots is None:
+            trusted_roots = _signing.PINNED_PLATFORM_ROOTS
+        self._roots = tuple(trusted_roots)
         self._api_url = api_url.rstrip("/")
         self._instance_id = instance_id
         if logger is None:
@@ -186,19 +207,20 @@ class Client(WebhookHandlers, BackgroundUsageReports):
         self._async_nonces = inspect.iscoroutinefunction(self._nonces.check_and_remember)
         self._limiter = RefreshLimiter(clock=elapsed)
 
-        hello: dict[str, str] = {"sdkVersion": __version__, "sdkLanguage": _SDK_LANGUAGE}
+        hello: dict[str, Any] = {"sdkVersion": __version__, "sdkLanguage": _SDK_LANGUAGE}
         if instance_id:
             hello["instanceId"] = instance_id
+        if backend is not None and selector is not None:
+            hello["target"] = {"backend": backend, "environment": selector.target}
         self._bootstrap = BootstrapClient(
             secret_key=secret_key,
             endpoint=self._api_url + BOOTSTRAP_PATH,
             request_body=dumps(hello),
             transport=self._http,
             now=elapsed,
-            environments=environments,
+            selector=selector,
+            targeted="target" in hello,
         )
-        self._elapsed = elapsed
-        self._jwks: JWKSClient | None = None
         self._delivery = PostStreamDelivery(
             api_url=self._api_url,
             transport=self._http,
@@ -206,13 +228,10 @@ class Client(WebhookHandlers, BackgroundUsageReports):
             now=now,
             sleep=sleep,
         )
-        self._jwks_lock = threading.Lock()
         self._webhooks = Receiver(
-            secret_key=secret_key,
-            api_url=self._api_url,
-            transport=self._http,
+            key_id=self._key_id,
+            roots=self._roots,
             authorization=self._webhook_authorization,
-            explicit_secrets=webhook_secrets,
             store=webhook_store,
             now=now,
             logger=self._logger,
@@ -250,6 +269,15 @@ class Client(WebhookHandlers, BackgroundUsageReports):
     def __repr__(self) -> str:
         return f"<farthershore_backend.Client api_url={self._api_url!r}>"
 
+    def public_path(self, path: str) -> str:
+        """Return the path your customer called, for a path your app received.
+
+        It is the same path without the prefix ``base_path`` names. An adapter
+        compares it with ``WEBHOOK_PATH``. Pass :meth:`verify_request` the path
+        as received; it does this itself.
+        """
+        return without_base_path(self._base_path, path)
+
     def ready(self, routes: Iterable[tuple[str, str]] | None = None) -> ReconcileResult | None:
         """Load the configuration and tell the platform this process is ready.
 
@@ -257,11 +285,11 @@ class Client(WebhookHandlers, BackgroundUsageReports):
         error instead of a failure on the first request.
 
         Pass the routes the app serves, as ``(method, path)`` pairs, to also
-        compare them with the routes the business declares. A difference is
-        reported to the platform, where it shows up before a customer hits a
-        route that is declared but not served. The framework integrations
-        have a ``routes(app)`` helper that lists them. The comparison never
-        raises and never stops the app from starting.
+        compare them with the routes the business declares. The platform
+        records a difference and does nothing else with it, so check or log
+        the result's ``in_sync``. The framework integrations have a
+        ``routes(app)`` helper that lists them. The comparison never raises
+        and never stops the app from starting.
 
         Returns:
             What the comparison found, or ``None`` when no routes were given.
@@ -275,8 +303,8 @@ class Client(WebhookHandlers, BackgroundUsageReports):
             if routes is None:
                 return None
             return reconcile(
-                routes,
-                backend_id=config.backend_id,
+                [(method, self.public_path(path)) for method, path in routes],
+                backend_id=config.identity.backend_id,
                 surface_hash=config.surface_hash,
                 lock_version=config.lock_version,
                 pending={(r.method.upper(), r.path): r.id for r in config.routes if r.pending},
@@ -373,23 +401,29 @@ class Client(WebhookHandlers, BackgroundUsageReports):
         """Like :meth:`close`, without blocking the event loop."""
         return await asyncio.to_thread(self.close, timeout)
 
+    def flush(self, timeout: float | None = _CLOSE_TIMEOUT) -> bool:
+        """Wait for usage still being delivered, and leave the client open.
+
+        Call it before a handler returns on a host that freezes the process
+        between requests. Returns ``False`` when ``timeout`` seconds passed
+        with deliveries still in flight.
+        """
+        with self._executor_lock:
+            pending = set(self._pending)
+            if _active_warning() is None:
+                pending.update(self._warning_pending)
+        return not wait(pending, timeout=timeout).not_done
+
+    async def flush_async(self, timeout: float | None = _CLOSE_TIMEOUT) -> bool:
+        """Like :meth:`flush`, without blocking the event loop."""
+        return await asyncio.to_thread(self.flush, timeout)
+
     def _report_health(self, status: str) -> None:
-        payload = {"status": status}
+        payload: dict[str, Any] = {"status": status}
         if self._instance_id:
             payload["instanceId"] = self._instance_id
         try:
-            self._http(
-                HTTPRequest(
-                    method=_names.METHOD_POST,
-                    url=self._api_url + _HEALTH_PATH,
-                    headers={
-                        _names.HEADER_AUTHORIZATION: _names.BEARER + self._secret_key,
-                        _names.HEADER_CONTENT_TYPE: _names.JSON,
-                    },
-                    body=dumps(payload),
-                    timeout=_HEALTH_TIMEOUT,
-                )
-            )
+            self._post_report(_HEALTH_PATH, payload)
         except Exception as error:
             _safe_warn(self._logger.debug, "health status %r was not reported: %s", status, error)
 
@@ -406,23 +440,25 @@ class Client(WebhookHandlers, BackgroundUsageReports):
         """
         if self._async_nonces:
             raise TypeError("an async nonce store needs verify_request_async")
+        request = self._public(request)
         config, checked = self._check(request, blocking=True)
-        self._consume(self._seen(checked.request_id))
+        _verify.consume(self._seen(checked.request_id))
         return self._complete(request, config, checked)
 
     async def verify_request_async(self, request: IncomingRequest) -> Context:
         """Like :meth:`verify_request`, without blocking the event loop.
 
-        Once configuration and keys are cached it runs inline and makes no
-        network call. Loading or refreshing them happens in a worker thread.
+        Once the configuration is cached it runs inline and makes no network
+        call. Loading or refreshing it happens in a worker thread.
         """
+        request = self._public(request)
         if request.body is not None and len(request.body) > _INLINE_BODY_BYTES:
             config, checked = await asyncio.to_thread(self._check, request, True)
         else:
             try:
                 config, checked = self._check(request, blocking=False)
             except WouldBlock:
-                await self._warm(request.headers.get(_names.HEADER_KEY_ID))
+                await self._warm()
                 try:
                     config, checked = self._check(request, blocking=False)
                 except WouldBlock:
@@ -437,52 +473,26 @@ class Client(WebhookHandlers, BackgroundUsageReports):
                 seen = await asyncio.to_thread(store.check_and_remember, checked.request_id)
         except Exception as error:
             seen = error
-        self._consume(seen)
+        _verify.consume(seen)
         return self._complete(request, config, checked)
-
-    async def _warm(self, kid: str | None) -> None:
-        """Load the configuration and keys once for every request waiting on them."""
-        loop = asyncio.get_running_loop()
-        warming = self._warming.get(loop)
-        if warming is None:
-
-            def load() -> None:
-                # A failure is reported by the check that follows, per request.
-                with contextlib.suppress(FartherShoreError):
-                    config = self._bootstrap.get()
-                    if kid:
-                        self._keys(config).get_key(kid)
-
-            warming = loop.run_in_executor(None, load)
-            self._warming[loop] = warming
-            warming.add_done_callback(lambda _: self._warming.pop(loop, None))
-        await asyncio.shield(warming)
-
-    def _keys(self, config: Config) -> JWKSClient:
-        with self._jwks_lock:
-            if self._jwks is None:
-                self._jwks = JWKSClient(
-                    url=config.jwks_url, transport=self._http, now=self._elapsed
-                )
-            return self._jwks
 
     def _check(self, request: IncomingRequest, blocking: bool) -> tuple[Config, Checked]:
         # Refuse malformed platform headers before loading configuration.
         signed = _verify.read_headers(request.headers)
-        _verify.check_age(signed.timestamp, self._now())
         config = self._bootstrap.get(blocking=blocking)
-        keys = self._keys(config)
         checked = _verify.check(
             request,
             signed,
             config=config,
-            key_for=lambda kid: keys.get_key(kid, blocking=blocking),
+            key_id=self._key_id,
+            roots=self._roots,
             refresh=self._bootstrap.refresh,
             limiter=self._limiter,
             age_seconds=self._bootstrap.age_seconds,
             now=self._now(),
             logger=self._logger,
             blocking=blocking,
+            proven=request.proof is not None and request.proof.covers(self, request, signed),
         )
         return config, checked
 
@@ -491,21 +501,6 @@ class Client(WebhookHandlers, BackgroundUsageReports):
             return self._nonces.check_and_remember(request_id)  # type: ignore[return-value]
         except Exception as error:
             return error
-
-    @staticmethod
-    def _consume(seen: object) -> None:
-        # Consume the request id last so earlier refusals can be retried.
-        if isinstance(seen, Exception):
-            raise FartherShoreError(
-                ErrorCode.REPLAYED_NONCE,
-                "replay store is unavailable, refusing the request rather than skipping "
-                f"one-time-use enforcement: {seen}",
-            )
-        if seen is not False:
-            raise FartherShoreError(
-                ErrorCode.REPLAYED_NONCE,
-                f"{_names.HEADER_REQUEST_ID} has already been seen (replay)",
-            )
 
     def _complete(self, request: IncomingRequest, config: Config, checked: Checked) -> Context:
         principal = None
@@ -535,8 +530,10 @@ class Client(WebhookHandlers, BackgroundUsageReports):
             backend_id=checked.backend_id,
             route_id=checked.route_id,
             policy_version=checked.policy_version,
-            signed_at=datetime.fromtimestamp(checked.timestamp, tz=timezone.utc),
+            signed_at=datetime.fromtimestamp(checked.timestamp, tz=UTC),
             body_hash=checked.body_hash,
+            environment_epoch=checked.environment_epoch,
+            report_url=checked.report_url,
             principal=principal,
             signed_context=checked.signed,
             reporter=Reporter(
@@ -622,26 +619,12 @@ class Client(WebhookHandlers, BackgroundUsageReports):
         with self._executor_lock:
             self._pending.discard(future)
 
-    def handle_webhook(
-        self, method: str, headers: Mapping[str, str], body: bytes
-    ) -> WebhookResponse:
-        """Answer a request for the webhook path.
-
-        The middleware calls it. Call it yourself only when integrating a
-        framework that has no adapter.
-        """
-        return self._webhooks.handle(method, headers, body)
-
-    async def handle_webhook_async(
-        self, method: str, headers: Mapping[str, str], body: bytes
-    ) -> WebhookResponse:
-        """Like :meth:`handle_webhook`, without blocking the event loop."""
-        return await self._webhooks.handle_async(method, headers, body)
-
     def _webhook_authorization(self, environment_id: str | None) -> Authorization:
         config = self._bootstrap.get()
-        if config.environment(environment_id) is None and self._limiter.try_acquire(
-            f"webhook-environment:{environment_id}"
+        if (
+            config.environment(environment_id) is None
+            and not config.identity.exact
+            and self._limiter.try_acquire(f"webhook-environment:{environment_id}")
         ):
             config = self._bootstrap.refresh()
         return Authorization.of(config)

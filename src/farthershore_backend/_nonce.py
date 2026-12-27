@@ -9,9 +9,7 @@ from typing import Protocol, runtime_checkable
 from . import _wire
 
 _DEFAULT_MAX_ENTRIES = 250_000
-# A signature is accepted from one replay window before its timestamp to one
-# after it, so an id must be remembered for both windows.
-_DEFAULT_TTL = float(2 * _wire.REPLAY_WINDOW_SECONDS + _wire.CLOCK_SKEW_SECONDS)
+_DEFAULT_TTL = float(_wire.REPLAY_RETENTION_SECONDS)
 
 
 @runtime_checkable
@@ -26,10 +24,9 @@ class NonceStore(Protocol):
     def check_and_remember(self, request_id: str) -> bool:
         """Return whether the id was already seen, and remember it if not.
 
-        An id must be remembered for at least 605 seconds: a signed request
-        is accepted for five minutes either side of its timestamp. An exception
-        refuses the request: a store that cannot answer never lets a request
-        through.
+        An id must be remembered for at least 70 seconds: a signed request is
+        accepted for about a minute. An exception refuses the request: a store
+        that cannot answer never lets a request through.
         """
         ...
 
@@ -74,10 +71,10 @@ class MemoryNonceStore:
             now = self._clock()
             previous = self._seen.get(request_id)
             if previous is not None:
-                if now - previous < self._ttl:
+                if now - previous <= self._ttl:
                     return True
                 del self._seen[request_id]
-            while self._order and now - self._order[0][1] >= self._ttl:
+            while self._order and now - self._order[0][1] > self._ttl:
                 expired_id, expired_at = self._order.popleft()
                 # An id that expired and was accepted again has a newer entry
                 # later in the queue; only the matching entry owns the id.

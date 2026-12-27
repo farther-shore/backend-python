@@ -20,7 +20,10 @@ EMPTY_BODY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b785
 STREAMING_BODY_HASH = "STREAM"
 
 CLOCK_SKEW_SECONDS = 5
-REPLAY_WINDOW_SECONDS = 300
+SIGNATURE_WINDOW_SECONDS = 60
+# A signature is accepted from the skew before its timestamp until the window
+# and the skew after it, so an id must be remembered for all of that.
+REPLAY_RETENTION_SECONDS = SIGNATURE_WINDOW_SECONDS + 2 * CLOCK_SKEW_SECONDS
 
 _CONTEXT_PREFIX = "fsctx."
 _CONTEXT_SUFFIX = ".v1"
@@ -30,8 +33,7 @@ _EXEMPT_CONTENT_TYPES = frozenset(
     {"text/event-stream", "application/octet-stream", "multipart/form-data"}
 )
 
-_BASE64URL = re.compile(r"[A-Za-z0-9_-]*")
-_BASE64URL_SEGMENT = re.compile(r"[A-Za-z0-9_-]+")
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def body_hash_exempt(content_type: str | None) -> bool:
@@ -55,61 +57,18 @@ def hash_body(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()
 
 
-def canonical_string(
-    *,
-    method: str,
-    path: str,
-    query: str,
-    body_hash: str,
-    request_id: str,
-    timestamp: int,
-    business_id: str,
-    backend_id: str,
-    route_id: str,
-    policy_version: str,
-    context_hash: str,
-    environment_id: str,
-) -> str:
-    return "\n".join(
-        (
-            f"method:{method.upper()}",
-            f"path:{path}",
-            f"query:{query}",
-            f"body-hash:{body_hash}",
-            f"request-id:{request_id}",
-            f"timestamp:{timestamp}",
-            f"business-id:{business_id}",
-            f"backend-id:{backend_id}",
-            f"route-id:{route_id}",
-            f"policy-version:{policy_version}",
-            f"context-hash:{context_hash}",
-            f"environment-id:{environment_id}",
-        )
-    )
-
-
 def decode_base64url(value: str) -> bytes:
-    """Decode unpadded or padded base64url, refusing any other character."""
-    stripped = value.rstrip("=")
-    if not _BASE64URL.fullmatch(stripped) or len(stripped) % 4 == 1:
+    """Decode unpadded base64url, refusing every spelling but the canonical one."""
+    if not _BASE64URL.fullmatch(value) or len(value) % 4 == 1:
         raise ValueError("not base64url")
-    return base64.urlsafe_b64decode(stripped + "=" * (-len(stripped) % 4))
+    raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    if encode_base64url(raw) != value:
+        raise ValueError("not canonical base64url")
+    return raw
 
 
 def encode_base64url(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
-
-
-def public_key_from_jwk(jwk: Any) -> Ed25519PublicKey:
-    if not isinstance(jwk, dict) or jwk.get("kty") != "OKP" or jwk.get("crv") != "Ed25519":
-        raise ValueError("not an Ed25519 key")
-    x = jwk.get("x")
-    if not isinstance(x, str):
-        raise ValueError("malformed public key")
-    raw = decode_base64url(x)
-    if len(raw) != 32:
-        raise ValueError("malformed public key")
-    return Ed25519PublicKey.from_public_bytes(raw)
 
 
 def verify(canonical: str, signature: str, key: Ed25519PublicKey) -> bool:
@@ -150,8 +109,6 @@ def decode_context(header: str) -> dict[str, Any] | None:
     ):
         return None
     segment = header[len(_CONTEXT_PREFIX) : len(header) - len(_CONTEXT_SUFFIX)]
-    if not _BASE64URL_SEGMENT.fullmatch(segment):
-        return None
     try:
         claims = loads_strict(decode_base64url(segment))
     except (ValueError, RecursionError):

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
-from . import _wire
+from . import _signing, _wire
 from ._errors import ConfigurationError, FartherShoreError
 from ._vocabulary import SECRET_KEY_ENV, ErrorCode
 
@@ -17,6 +18,7 @@ def check_options(
     instance_id: object,
     logger: object,
     http_client: object,
+    trusted_roots: object,
 ) -> None:
     """Refuse options a client cannot work with, before it is built."""
     if not isinstance(secret_key, str):
@@ -41,3 +43,17 @@ def check_options(
         raise ConfigurationError("logger must be a logging.Logger")
     if http_client is not None and not callable(http_client):
         raise ConfigurationError("http_client must be a callable that takes an HTTPRequest")
+    if trusted_roots is not None:
+        _check_roots(trusted_roots)
+
+
+def _check_roots(roots: object) -> None:
+    if not isinstance(roots, Sequence) or not roots:
+        raise ConfigurationError("trusted_roots must list at least one PlatformRoot")
+    for root in roots:
+        if not isinstance(root, _signing.PlatformRoot):
+            raise ConfigurationError("trusted_roots must list PlatformRoot values")
+        try:
+            _signing.check_root(root)
+        except (TypeError, ValueError):
+            raise ConfigurationError("a trusted root has a malformed id or public key") from None

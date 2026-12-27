@@ -42,7 +42,9 @@ class FartherShoreError(Exception):
             your code and never answered.
         message: A description for logs. It is never sent to the caller.
         details: Extra string fields merged into the response body. A
-            ``route_unknown`` error names the ``routeId`` that was not served.
+            ``route_unknown`` error names the ``routeId`` that was not served,
+            and a signature refusal may say its ``reason``, one of
+            :class:`SignatureRefusalReason`.
         required_permission: The permission a ``permission_denied`` error was
             raised for. It is not sent in the response.
     """
@@ -134,9 +136,12 @@ class WebhookVerificationError(FartherShoreError):
 
     Attributes:
         reason: Which check failed.
+        detail: What exactly was wrong, where that says more than the reason:
+            a :class:`SignatureRefusalReason` or an :class:`ErrorCode` value,
+            ``key_ids`` or ``malformed_body``. ``None`` otherwise.
     """
 
-    def __init__(self, reason: WebhookVerificationReason) -> None:
+    def __init__(self, reason: WebhookVerificationReason, detail: str | None = None) -> None:
         Exception.__init__(self, reason.value)
         self.code = None
         self.status = None
@@ -144,3 +149,4 @@ class WebhookVerificationError(FartherShoreError):
         self.details = {}
         self.required_permission = None
         self.reason = reason
+        self.detail = detail

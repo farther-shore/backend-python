@@ -130,6 +130,17 @@ def test_a_stream_is_billed_when_it_completes_and_when_the_caller_leaves(server:
     assert [r["meters"] for r in server.wait_for_reports(2)] == [{"tokens": 6}, {"tokens": 5}]
 
 
+def test_a_chunked_webhook_over_the_limit_is_answered(server: Server) -> None:
+    """Closing with much of the body unread would reset the connection instead."""
+    for path in ("/_fs/webhooks", "/django/_fs/webhooks"):
+        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+        connection.request("POST", path, body=iter([b"x" * 65536] * 40), encode_chunked=True)
+        response = connection.getresponse()
+        assert (path, response.status) == (path, 413)
+        assert json.loads(response.read()) == {"error": ErrorCode.PAYLOAD_TOO_LARGE}
+        connection.close()
+
+
 def test_the_in_memory_replay_store_covers_one_worker_process(server: Server) -> None:
     """Each worker remembers the ids it saw, so a replay gets through once per worker."""
     headers = server.platform.sign("POST", "/v1/echo", body=b"{}", caller=CALLER)

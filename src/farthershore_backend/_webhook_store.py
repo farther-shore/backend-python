@@ -1,4 +1,4 @@
-"""What a webhook delivery is answered with, and the store that de-duplicates deliveries."""
+"""How a webhook delivery is answered, and the store that de-duplicates deliveries."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ._vocabulary import WebhookClaimState
+from ._vocabulary import ErrorCode, WebhookClaimState, WebhookVerificationReason
 
 
 @dataclass(frozen=True)
@@ -16,6 +16,21 @@ class WebhookResponse:
     status: int
     body: Mapping[str, Any]
     headers: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class WebhookRejection:
+    """A delivery that was refused before any handler ran.
+
+    Attributes:
+        reason: The code the delivery was answered with.
+        detail: What exactly was wrong, for logs, when the reason alone does
+            not say. For a failed signature it is
+            :attr:`WebhookVerificationError.detail`.
+    """
+
+    reason: ErrorCode | WebhookVerificationReason
+    detail: str | None = None
 
 
 @dataclass(frozen=True)

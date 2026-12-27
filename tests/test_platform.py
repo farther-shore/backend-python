@@ -15,11 +15,11 @@ from farthershore_backend import (
     IncomingRequest,
     MemoryNonceStore,
 )
+from farthershore_backend._flight import Flight
 from farthershore_backend._nonce import RefreshLimiter
-from farthershore_backend._platform import Flight, parse_config
+from farthershore_backend._platform import parse_config
 
 BOOTSTRAP = "/v1/runtime/bootstrap"
-JWKS = "/.well-known/jwks.json"
 
 
 def refused(client: Client, request: IncomingRequest) -> FartherShoreError:
@@ -97,7 +97,7 @@ def test_a_rejected_key_is_not_retried_at_once(platform: Platform, clock: Clock)
 def test_a_malformed_request_never_loads_the_configuration(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
-    junk = IncomingRequest(method="POST", path="/v1/echo", headers={"x-fs-signature": "x"})
+    junk = IncomingRequest(method="POST", path="/v1/echo", headers={"x-fs-signature-v2": "x"})
     for _ in range(5):
         assert refused(client, junk).code == ErrorCode.MALFORMED_SIGNATURE
     huge = platform.request(clock=clock)
@@ -106,40 +106,6 @@ def test_a_malformed_request_never_loads_the_configuration(
     )
     assert refused(client, huge).code == ErrorCode.MALFORMED_SIGNATURE
     assert platform.calls == []
-
-
-def test_failing_keys_are_left_alone_for_a_few_seconds(
-    platform: Platform, client: Client, clock: Clock
-) -> None:
-    platform.fail[JWKS] = OSError("connection refused")
-    for _ in range(10):
-        assert refused(client, platform.request(clock=clock)).code == ErrorCode.JWKS_UNAVAILABLE
-    assert platform.count(JWKS) == 1
-    clock.advance(6)
-    refused(client, platform.request(clock=clock))
-    assert platform.count(JWKS) == 2
-
-
-def test_many_unknown_key_ids_cause_one_lookup(
-    platform: Platform, client: Client, clock: Clock
-) -> None:
-    client.verify_request(platform.request(clock=clock))
-
-    def with_key(kid: str) -> IncomingRequest:
-        request = platform.request(clock=clock)
-        return IncomingRequest(
-            method=request.method,
-            path=request.path,
-            headers={**request.headers, "x-fs-key-id": kid},
-        )
-
-    for index in range(20):
-        assert refused(client, with_key(f"junk-{index % 2}")).code == ErrorCode.UNKNOWN_KEY_ID
-    assert platform.count(JWKS) == 2
-    clock.advance(11)
-    refused(client, with_key("junk-2"))
-    assert platform.count(JWKS) == 3
-    client.verify_request(platform.request(clock=clock))
 
 
 def test_configuration_is_refreshed_after_its_lifetime(
@@ -163,13 +129,14 @@ def test_refresh_interval_has_a_floor(platform: Platform, client: Client, clock:
     assert platform.count(BOOTSTRAP) == 1
 
 
-def test_stale_configuration_serves_for_five_minutes_then_refuses(
-    platform: Platform, client: Client, clock: Clock
+@pytest.mark.parametrize("lifetime", [60, 3600])
+def test_a_configuration_outlives_its_due_refresh_by_five_minutes_then_refuses(
+    platform: Platform, client: Client, clock: Clock, lifetime: int
 ) -> None:
-    platform.overrides["refreshAfterSeconds"] = 60
+    platform.overrides["refreshAfterSeconds"] = lifetime
     client.verify_request(platform.request(clock=clock))
     platform.fail[BOOTSTRAP] = error(503)
-    clock.advance(299)
+    clock.advance(lifetime + 299)
     client.verify_request(platform.request(clock=clock))
     clock.advance(2)
     failure = refused(client, platform.request(clock=clock))
@@ -215,7 +182,14 @@ def test_a_key_rejected_on_refresh_refuses_at_once(
             ]
         },
         {"environment": {"accepts": {"production": True, "nonProduction": "some"}}},
-        {"verification": ...},
+        {"backend": ...},
+        {"environment": {"epoch": 0}},
+        {"environment": {"epoch": "1"}},
+        {"environment": {"epoch": True}},
+        {"environment": {"epoch": 1.5}},
+        {"environment": {"epoch": 1, "id": ""}},
+        {"environment": {"epoch": 1, "id": 7}},
+        {"environment": {"epoch": 1, "id": ...}},
         {"business": ...},
     ],
     ids=str,
@@ -232,66 +206,6 @@ def test_parse_config_refuses_non_objects() -> None:
     for body in (None, [], "x", 3):
         with pytest.raises(FartherShoreError):
             parse_config(body)
-
-
-def test_keys_are_cached_for_five_minutes(platform: Platform, client: Client, clock: Clock) -> None:
-    client.verify_request(platform.request(clock=clock))
-    clock.advance(299)
-    client.verify_request(platform.request(clock=clock))
-    assert platform.count(JWKS) == 1
-    clock.advance(2)
-    client.verify_request(platform.request(clock=clock))
-    assert platform.count(JWKS) == 2
-
-
-def test_stale_keys_serve_for_fifteen_minutes_then_refuse(
-    platform: Platform, client: Client, clock: Clock
-) -> None:
-    client.verify_request(platform.request(clock=clock))
-    platform.fail[JWKS] = error(503)
-    clock.advance(899)
-    client.verify_request(platform.request(clock=clock))
-    clock.advance(2)
-    failure = refused(client, platform.request(clock=clock))
-    assert failure.code == ErrorCode.JWKS_UNAVAILABLE
-    assert "900s limit" in failure.message
-    del platform.fail[JWKS]
-    clock.advance(6)
-    client.verify_request(platform.request(clock=clock))
-
-
-def test_an_unknown_key_id_is_looked_up_once_per_thirty_seconds(
-    platform: Platform, client: Client, clock: Clock
-) -> None:
-    client.verify_request(platform.request(clock=clock))
-
-    def unknown() -> IncomingRequest:
-        request = platform.request(clock=clock)
-        return IncomingRequest(
-            method=request.method,
-            path=request.path,
-            headers={**request.headers, "x-fs-key-id": "rotated"},
-        )
-
-    assert refused(client, unknown()).code == ErrorCode.UNKNOWN_KEY_ID
-    assert platform.count(JWKS) == 2
-    for _ in range(5):
-        assert refused(client, unknown()).code == ErrorCode.UNKNOWN_KEY_ID
-    assert platform.count(JWKS) == 2
-    clock.advance(31)
-    refused(client, unknown())
-    assert platform.count(JWKS) == 3
-
-
-def test_malformed_keys_are_skipped(platform: Platform, client: Client, clock: Clock) -> None:
-    platform.fail[JWKS] = HTTPResponse(
-        status=200,
-        body=b'{"keys":[{"kty":"RSA","kid":"fake-platform-key"},{"kid":7},"x"]}',
-    )
-    assert refused(client, platform.request(clock=clock)).code == ErrorCode.UNKNOWN_KEY_ID
-    platform.fail[JWKS] = HTTPResponse(status=200, body=b'{"keys":"none"}')
-    cold = platform.client(_now=clock)
-    assert refused(cold, platform.request(clock=clock)).code == ErrorCode.JWKS_UNAVAILABLE
 
 
 def test_concurrent_first_requests_share_one_configuration_fetch(platform: Platform) -> None:
@@ -321,14 +235,21 @@ def test_concurrent_first_requests_share_one_configuration_fetch(platform: Platf
         thread.join()
     assert errors == []
     assert platform.count(BOOTSTRAP) == 1
-    assert platform.count(JWKS) == 1
 
 
 def test_flight_shares_errors_and_recovers() -> None:
-    flight: Flight[int] = Flight()
+    answers = iter([RuntimeError("boom"), 7])
+
+    def work() -> int:
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    flight: Flight[int] = Flight(work, keep=lambda value: value, limit=10)
     with pytest.raises(RuntimeError):
-        flight.do(lambda: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert flight.do(lambda: 7) == 7
+        flight.do(5, unless=lambda: None)
+    assert flight.do(5, unless=lambda: None) == 7
 
 
 def test_memory_nonce_store_remembers_for_its_window() -> None:
@@ -336,7 +257,7 @@ def test_memory_nonce_store_remembers_for_its_window() -> None:
     store = MemoryNonceStore(clock=clock)
     assert store.check_and_remember("a") is False
     assert store.check_and_remember("a") is True
-    clock.advance(604)
+    clock.advance(69)
     assert store.check_and_remember("a") is True
     clock.advance(2)
     assert store.check_and_remember("a") is False
@@ -385,66 +306,19 @@ def test_refresh_limiter_admits_one_refresh_per_key_per_window() -> None:
     assert limiter.try_acquire("c") is False
 
 
-def test_a_key_id_refused_without_a_lookup_is_looked_up_when_one_is_due(
+def test_an_answer_nested_too_deeply_to_read_is_refused(
     platform: Platform, client: Client, clock: Clock
 ) -> None:
+    platform.fail[BOOTSTRAP] = HTTPResponse(status=200, body=b"[" * 200_000)
+    assert refused(client, platform.request(clock=clock)).code == ErrorCode.JWKS_UNAVAILABLE
+
+
+def test_the_platform_cannot_widen_the_verification_window(
+    platform: Platform, client: Client, clock: Clock
+) -> None:
+    platform.overrides["verification"] = {"replayWindowSeconds": 900, "clockSkewSeconds": 900}
     client.verify_request(platform.request(clock=clock))
-
-    def with_key(kid: str) -> IncomingRequest:
-        request = platform.request(clock=clock)
-        return IncomingRequest(
-            method=request.method,
-            path=request.path,
-            headers={**request.headers, "x-fs-key-id": kid},
-        )
-
-    assert refused(client, with_key("junk")).code == ErrorCode.UNKNOWN_KEY_ID
-    assert platform.count(JWKS) == 2
-    clock.advance(2)
-    assert refused(client, with_key("rotated")).code == ErrorCode.UNKNOWN_KEY_ID
-    assert platform.count(JWKS) == 2
-    clock.advance(9)
-    refused(client, with_key("rotated"))
-    assert platform.count(JWKS) == 3
-
-
-def test_a_key_id_is_not_remembered_as_missing_when_the_keys_could_not_be_read(
-    platform: Platform, client: Client, clock: Clock
-) -> None:
-    client.verify_request(platform.request(clock=clock))
-    clock.advance(301)
-    platform.fail[JWKS] = OSError("down")
-    request = platform.request(clock=clock)
-    rotated = IncomingRequest(
-        method=request.method, path=request.path, headers={**request.headers, "x-fs-key-id": "new"}
-    )
-    assert refused(client, rotated).code == ErrorCode.UNKNOWN_KEY_ID
-    del platform.fail[JWKS]
-    clock.advance(6)
-    calls = platform.count(JWKS)
-    refused(client, rotated)
-    assert platform.count(JWKS) == calls + 1
-
-
-def test_a_request_too_old_for_any_configuration_costs_no_platform_call(
-    platform: Platform, client: Client, clock: Clock
-) -> None:
-    stale = platform.request(clock=clock)
-    clock.advance(306)
-    assert refused(client, stale).code == ErrorCode.EXPIRED_SIGNATURE
-    assert platform.calls == []
-
-
-def test_verification_windows_are_never_longer_than_ids_are_remembered(
-    platform: Platform, client: Client, clock: Clock
-) -> None:
-    platform.overrides["verification"] = {"replayWindowSeconds": 10**30, "clockSkewSeconds": 900}
-    request = platform.request(clock=clock)
-    client.verify_request(request)
-    config = client._bootstrap.get()
-    assert (config.replay_window_seconds, config.clock_skew_seconds) == (300, 5)
-    platform.overrides["verification"] = {"replayWindowSeconds": 60}
-    assert platform.client(_now=clock)._bootstrap.get().replay_window_seconds == 60
+    assert refused(client, platform.request(at=clock.now - 66)).code == ErrorCode.EXPIRED_SIGNATURE
 
 
 def test_secrets_stay_out_of_reprs(platform: Platform, client: Client, clock: Clock) -> None:
@@ -456,4 +330,4 @@ def test_secrets_stay_out_of_reprs(platform: Platform, client: Client, clock: Cl
     shown += repr(HTTPRequest("GET", "http://x", headers={"Authorization": "Bearer hidden-key"}))
     assert platform.secret_key not in shown
     assert "hidden-key" not in shown
-    assert request.headers["x-fs-signature"] not in shown
+    assert request.headers["x-fs-signature-v2"] not in shown

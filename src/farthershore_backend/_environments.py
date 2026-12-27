@@ -1,96 +1,105 @@
-"""Which environments a client serves, chosen in code when it is created."""
+"""The one backend and environment a client is for, chosen in code when it is created."""
 
 from __future__ import annotations
 
-import enum
-from collections.abc import Iterable
 from dataclasses import dataclass
 
 from ._errors import ConfigurationError
+from ._vocabulary import EnvironmentKind
 
-_HOW_TO_BUILD = (
-    "build an environment selector with EnvironmentSelector.production(), "
-    "EnvironmentSelector.preview(name) or EnvironmentSelector.all_previews()"
-)
+_PRODUCTION_NAMES = frozenset({EnvironmentKind.PRODUCTION.value, "prod"})
+_BACKEND_WILDCARDS = frozenset({"*", "all"})
+_ENVIRONMENT_WILDCARDS = frozenset({"*", "all", "all-previews", "non-production"})
 
 
-class _Kind(enum.Enum):
-    PRODUCTION = enum.auto()
-    PREVIEW = enum.auto()
-    ALL_PREVIEWS = enum.auto()
+def _concrete(name: str, wildcards: frozenset[str]) -> bool:
+    return bool(name) and name == name.strip() and name.lower() not in wildcards
 
 
 @dataclass(frozen=True)
 class EnvironmentSelector:
-    """One environment, or every preview, that a client serves.
+    """The one environment a client serves.
 
-    Build one with a class method and pass a list of them to
-    ``Client(environments=[...])``::
+    Build one with :func:`production` or :func:`preview`, and pass it to
+    ``Client(environment=...)``.
 
-        Client(environments=[EnvironmentSelector.production()])
-        Client(environments=[EnvironmentSelector.preview("checkout-redesign")])
-        Client(environments=[EnvironmentSelector.all_previews()])
+    Attributes:
+        name: The preview's name, slug or id, or ``None`` for production.
     """
 
-    _kind: _Kind
-    _name: str | None = None
+    name: str | None
 
     def __post_init__(self) -> None:
-        if not isinstance(self._kind, _Kind):
-            raise ConfigurationError(_HOW_TO_BUILD)
-        if self._kind is _Kind.PREVIEW:
-            if not isinstance(self._name, str):
-                raise ConfigurationError("a preview is named by its slug or id, as a string")
-            if not self._name:
-                raise ConfigurationError("a preview's slug or id cannot be empty")
-        elif self._name is not None:
-            raise ConfigurationError("only a preview selector takes a name")
-
-    @classmethod
-    def production(cls) -> EnvironmentSelector:
-        """Production, and nothing else."""
-        return cls(_Kind.PRODUCTION)
-
-    @classmethod
-    def preview(cls, name: str) -> EnvironmentSelector:
-        """The preview with this slug or id. It never matches production."""
-        return cls(_Kind.PREVIEW, name)
-
-    @classmethod
-    def all_previews(cls) -> EnvironmentSelector:
-        """Every preview environment, and not production."""
-        return cls(_Kind.ALL_PREVIEWS)
-
-    def admits(self, environment_id: str | None, slug: str) -> bool:
-        """Whether this selector covers the environment with this id and slug.
-
-        Production has the id ``None``. A preview selector never covers
-        production, whatever its name.
-        """
-        if self._kind is _Kind.PRODUCTION:
-            return environment_id is None
-        if environment_id is None:
-            return False
-        if self._kind is _Kind.ALL_PREVIEWS:
-            return True
-        return self._name in (environment_id, slug)
-
-
-def narrowing(
-    environments: Iterable[EnvironmentSelector] | None,
-) -> frozenset[EnvironmentSelector] | None:
-    """Validate a client's ``environments`` setting. ``None`` serves every environment."""
-    if environments is None:
-        return None
-    if not isinstance(environments, Iterable):
-        raise ConfigurationError(f"environments must be a list; {_HOW_TO_BUILD}")
-    entries = tuple(environments)
-    if not entries:
-        raise ConfigurationError("environments must name at least one environment")
-    for entry in entries:
-        if not isinstance(entry, EnvironmentSelector):
+        if self.name is None:
+            return
+        if (
+            not isinstance(self.name, str)
+            or not _concrete(self.name, _ENVIRONMENT_WILDCARDS)
+            or self.name.lower() in _PRODUCTION_NAMES
+        ):
             raise ConfigurationError(
-                f"environments takes EnvironmentSelector values, not {type(entry).__name__}; "
-                + _HOW_TO_BUILD
+                "a preview needs its own name, slug or id, not a wildcard or production"
             )
-    return frozenset(entries)
+
+    @property
+    def target(self) -> str:
+        """The name the platform knows the environment by."""
+        if self.name is None:
+            return EnvironmentKind.PRODUCTION.value
+        return self.name
+
+    def selects_kind_of(self, environment_id: str | None) -> bool:
+        """Whether both are production, whose id is ``None``, or both are previews."""
+        return (self.name is None) == (environment_id is None)
+
+    def selects(self, environment_id: str | None, slug: str, name: str) -> bool:
+        """Whether this is the environment with this id, slug and name.
+
+        A preview selector never selects production.
+        """
+        if not self.selects_kind_of(environment_id):
+            return False
+        return self.name is None or self.name in (environment_id, slug, name)
+
+
+def production() -> EnvironmentSelector:
+    """Select production, for ``Client(environment=...)``."""
+    return EnvironmentSelector(None)
+
+
+def preview(name: str) -> EnvironmentSelector:
+    """Select the preview with this name, slug or id, for ``Client(environment=...)``.
+
+    Raises:
+        ConfigurationError: The name is empty, a wildcard or production.
+    """
+    if name is None:
+        raise ConfigurationError("a preview needs its name, slug or id")
+    return EnvironmentSelector(name)
+
+
+def selector_from(value: object) -> EnvironmentSelector | None:
+    """Read a client's ``environment`` setting. ``None`` serves every one the key does."""
+    if value is None or isinstance(value, EnvironmentSelector):
+        return value
+    if not isinstance(value, str):
+        raise ConfigurationError(
+            "environment takes production(), preview(name) or one environment's name, "
+            f"not {type(value).__name__}"
+        )
+    if value in _PRODUCTION_NAMES:
+        return production()
+    return preview(value)
+
+
+def check_backend(backend: object, environment: EnvironmentSelector | None) -> str | None:
+    """Read a client's ``backend`` setting."""
+    if backend is None:
+        return None
+    if not isinstance(backend, str) or not _concrete(backend, _BACKEND_WILDCARDS):
+        raise ConfigurationError("backend must be one backend's slug or id")
+    if environment is None:
+        raise ConfigurationError(
+            "backend needs environment too: pass production(), preview(name) or its name"
+        )
+    return backend

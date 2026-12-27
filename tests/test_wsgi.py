@@ -113,7 +113,7 @@ def test_the_request_target_as_sent(env: dict[str, str], expected: tuple[str, st
 def test_headers_are_read_from_the_environ() -> None:
     found = wsgi.headers(
         {
-            "HTTP_X_FS_SIGNATURE": "sig",
+            "HTTP_X_FS_SIGNATURE_V2": "sig",
             "HTTP_X_FS_ENVIRONMENT_ID": "",
             "CONTENT_TYPE": "application/json",
             "CONTENT_LENGTH": "",
@@ -123,7 +123,7 @@ def test_headers_are_read_from_the_environ() -> None:
         }
     )
     assert found == {
-        "x-fs-signature": "sig",
+        "x-fs-signature-v2": "sig",
         "x-fs-environment-id": "",
         "content-type": "application/json",
         "accept": "*/*",
@@ -181,6 +181,25 @@ def test_a_declared_length_over_the_ceiling_is_refused_without_reading(
     exchange, body = run(FartherShoreMiddleware(ok, platform.client()), env)
     assert (exchange.code, json.loads(body)) == (413, {"error": ErrorCode.BODY_TOO_LARGE})
     assert env["wsgi.input"].tell() == 0
+
+
+def test_a_body_read_before_the_middleware_is_refused(platform: Platform) -> None:
+    # Signed as having no body. A body was added on the way, and middleware
+    # mounted in front read and kept it, leaving nothing to verify.
+    added = b'{"admin":true}'
+    env = environ(platform)
+    env["CONTENT_LENGTH"] = str(len(added))
+    env["wsgi.input"] = io.BytesIO(added)
+    env["wsgi.input"].read()
+    ran: list[bool] = []
+
+    def app(environ: Any, start_response: Any) -> Any:
+        ran.append(True)
+        return ok(environ, start_response)
+
+    exchange, body = run(FartherShoreMiddleware(app, platform.client()), env)
+    assert (exchange.code, json.loads(body)) == (400, {"error": ErrorCode.RAW_BODY_UNAVAILABLE})
+    assert ran == []
 
 
 def test_an_exempt_body_is_left_for_the_app(platform: Platform) -> None:

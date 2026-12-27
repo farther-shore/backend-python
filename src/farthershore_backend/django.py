@@ -12,6 +12,12 @@ and set ``FARTHERSHORE_CLIENT`` in settings to the
 
     FARTHERSHORE_CLIENT = Client()
 
+Creating a client needs the secret key. Where settings are also imported
+without it, as by ``collectstatic`` in an image build, name a function that
+creates the client instead. It is called when Django loads its middleware::
+
+    FARTHERSHORE_CLIENT = "myproject.farthershore.client"
+
 It verifies every request and sets ``request.farthershore``::
 
     from farthershore_backend import require_principal
@@ -24,13 +30,19 @@ It verifies every request and sets ``request.farthershore``::
 
 from __future__ import annotations
 
+import functools
+import io
 from collections.abc import AsyncIterator, Callable, Iterator
-from typing import Any
+from dataclasses import replace
+from typing import Any, TypeVar
 
 from asgiref.sync import iscoroutinefunction, markcoroutinefunction
 from django.conf import settings
+from django.core.signals import got_request_exception
 from django.http import HttpRequest, HttpResponse
+from django.http.request import RawPostDataException
 from django.http.response import HttpResponseBase
+from django.utils.module_loading import import_string
 
 from . import (
     MAX_BODY_BYTES,
@@ -41,15 +53,20 @@ from . import (
     IncomingRequest,
     adapter,
     body_hash_exempt,
+    require_principal,
     wsgi,
 )
 
-__all__ = ["CLIENT_SETTING", "FartherShoreMiddleware", "get_context"]
+__all__ = ["CLIENT_SETTING", "FartherShoreMiddleware", "get_context", "requires"]
+
+_View = TypeVar("_View", bound=Callable[..., Any])
 
 CLIENT_SETTING = "FARTHERSHORE_CLIENT"
 """The Django setting that holds the :class:`~farthershore_backend.Client` to verify with."""
 
 _ATTRIBUTE = adapter.CONTEXT_KEY
+_RESPONSE_ATTRIBUTE = "_" + adapter.CONTEXT_KEY + "_response"
+_SIGNAL_ID = __name__ + ".abandon"
 _GET = "GET"
 _POST = "POST"
 
@@ -64,6 +81,70 @@ def get_context(request: HttpRequest) -> Context | None:
     if isinstance(context, Context):
         return context
     return None
+
+
+def requires(permission: str) -> Callable[[_View], _View]:
+    """Return a decorator for a view that requires a caller holding ``permission``.
+
+    A request with no caller is answered with 401 ``principal_required``; a
+    caller without the permission with 403 ``permission_denied``::
+
+        @requires("widgets:write")
+        def create_widget(request): ...
+    """
+
+    def decorate(view: _View) -> _View:
+        if iscoroutinefunction(view):
+
+            @functools.wraps(view)
+            async def guarded_async(request: HttpRequest, *args: Any, **kwargs: Any) -> Any:
+                require_principal(get_context(request), permission=permission)
+                return await view(request, *args, **kwargs)
+
+            return guarded_async  # type: ignore[return-value]
+
+        @functools.wraps(view)
+        def guarded(request: HttpRequest, *args: Any, **kwargs: Any) -> Any:
+            require_principal(get_context(request), permission=permission)
+            return view(request, *args, **kwargs)
+
+        return guarded  # type: ignore[return-value]
+
+    return decorate
+
+
+def _abandon(sender: Any, request: HttpRequest | None = None, **extra: Any) -> None:  # noqa: ARG001
+    """Drop the usage of a request Django is about to answer with its own 500.
+
+    Django turns an unhandled exception into a response below the middleware,
+    which therefore never sees it raised.
+    """
+    if request is None:
+        return
+    context = get_context(request)
+    state = getattr(request, _RESPONSE_ATTRIBUTE, None)
+    if context is not None and isinstance(state, adapter.ResponseState):
+        adapter.abandon(state, context)
+
+
+def _configured_client() -> Client:
+    """Return the client the settings name.
+
+    The setting holds a client, a function that returns one, or the dotted
+    path of either. The last two are resolved here, when Django loads its
+    middleware, so settings can be imported without the secret key.
+    """
+    configured = getattr(settings, CLIENT_SETTING, None)
+    if isinstance(configured, str):
+        configured = import_string(configured)
+    if not isinstance(configured, Client) and callable(configured):
+        configured = configured()
+    if not isinstance(configured, Client):
+        raise ConfigurationError(
+            f"set {CLIENT_SETTING} in settings to the farthershore_backend.Client the "
+            "middleware verifies with, a function that returns it, or the dotted path of either"
+        )
+    return configured
 
 
 def _json(status: int, body: bytes, headers: dict[str, str] | None = None) -> HttpResponse:
@@ -96,8 +177,23 @@ def _describe(request: HttpRequest) -> tuple[str, str, dict[str, str]]:
     if raw_path:
         path = _text(raw_path).split("?", 1)[0]
     else:
-        path = wsgi.target({"PATH_INFO": request.path})[0]
+        path = adapter.quote_path(request.path)
     return path, _text(scope.get("query_string") or b""), headers
+
+
+def _buffer_chunked(request: HttpRequest, limit: int) -> bool:
+    """Let Django read a chunked body under WSGI. False when it is too large.
+
+    Django reads a request with no ``Content-Length`` as empty there, so the
+    view would lose a body the platform signed. Under ASGI it reads it all.
+    """
+    if hasattr(request, "scope") or hasattr(request, "_body") or request._read_started:
+        return True
+    body = wsgi.read_body(request.META, limit)
+    if body is None:
+        return False
+    request._stream = io.BytesIO(body)
+    return True
 
 
 def _strip(request: HttpRequest) -> None:
@@ -151,14 +247,15 @@ class FartherShoreMiddleware:
     type is exempt from hashing is not read at all.
 
     A :class:`~farthershore_backend.FartherShoreError` raised by a view is
-    answered the same way. Platform webhooks are answered on
-    ``POST /_fs/webhooks``.
+    answered the same way. Usage a view reported before it failed with any
+    other exception is dropped: the caller got a 500, not a result. Platform
+    webhooks are answered on ``POST /_fs/webhooks``.
 
     It works under WSGI and ASGI. List it before any middleware that reads
     the request.
 
     Raises:
-        ConfigurationError: ``FARTHERSHORE_CLIENT`` is not set to a
+        ConfigurationError: ``FARTHERSHORE_CLIENT`` does not give a
             :class:`~farthershore_backend.Client`.
     """
 
@@ -167,13 +264,8 @@ class FartherShoreMiddleware:
 
     def __init__(self, get_response: Callable[[HttpRequest], Any]) -> None:
         self.get_response = get_response
-        configured = getattr(settings, CLIENT_SETTING, None)
-        if not isinstance(configured, Client):
-            raise ConfigurationError(
-                f"set {CLIENT_SETTING} in settings to the farthershore_backend.Client "
-                "the middleware verifies with"
-            )
-        self.client: Client = configured
+        self.client: Client = _configured_client()
+        got_request_exception.connect(_abandon, dispatch_uid=_SIGNAL_ID)
         self._is_async = iscoroutinefunction(get_response)
         if self._is_async:
             markcoroutinefunction(self)
@@ -194,10 +286,17 @@ class FartherShoreMiddleware:
                 lambda body: self.client.handle_webhook(request.method or "", headers, body),
             )
         try:
+            proof = self.client.check_signature(prepared)
+        except FartherShoreError as error:
+            return self._refuse_unread(request, prepared, error)
+        prepared = self._read(request, replace(prepared, proof=proof))
+        if isinstance(prepared, HttpResponseBase):
+            return prepared
+        try:
             context = self.client.verify_request(prepared)
         except FartherShoreError as error:
             return self._refuse_unread(request, prepared, error)
-        self._attach(request, context)
+        self._attach(request, context, prepared)
         try:
             response = self.get_response(request)
         except BaseException:
@@ -215,15 +314,20 @@ class FartherShoreMiddleware:
         if prepared is None:
             headers = _describe(request)[2]
             body = self._webhook_body(request)
-            if isinstance(body, HttpResponseBase):
-                return body
             answer = await self.client.handle_webhook_async(request.method or "", headers, body)
             return _json(answer.status, adapter.json_body(answer.body), dict(answer.headers))
+        try:
+            proof = await self.client.check_signature_async(prepared)
+        except FartherShoreError as error:
+            return self._refuse_unread(request, prepared, error)
+        prepared = self._read(request, replace(prepared, proof=proof))
+        if isinstance(prepared, HttpResponseBase):
+            return prepared
         try:
             context = await self.client.verify_request_async(prepared)
         except FartherShoreError as error:
             return self._refuse_unread(request, prepared, error)
-        self._attach(request, context)
+        self._attach(request, context, prepared)
         try:
             response = await self.get_response(request)
         except BaseException:
@@ -242,46 +346,64 @@ class FartherShoreMiddleware:
             return _refuse(exception)
         return None
 
-    def _prepare(self, request: HttpRequest) -> IncomingRequest | HttpResponse | None:
-        """Describe the request for verification. ``None`` means the webhook path."""
+    def _prepare(self, request: HttpRequest) -> IncomingRequest | None:
+        """Describe the request, its body unread. ``None`` means the webhook path."""
         path, query, headers = _describe(request)
-        if path == adapter.WEBHOOK_PATH:
+        if self.client.public_path(path) == adapter.WEBHOOK_PATH:
             return None
-        body: bytes | None = None
-        exempt = False
-        # An unsigned request is refused before any of its body is read.
-        if headers.get(adapter.SIGNATURE_HEADER):
-            if body_hash_exempt(headers.get(adapter.CONTENT_TYPE_HEADER)):
-                exempt = True
-            else:
-                declared = adapter.declared_length(headers.get(adapter.CONTENT_LENGTH_HEADER))
-                if declared is not None and declared > MAX_BODY_BYTES:
-                    return _refuse(adapter.too_large())
-                body = request.body
         return IncomingRequest(
             method=request.method or _GET,
             path=path,
             raw_query=query,
             headers=headers,
-            body=body,
-            body_exempt=exempt,
             response=adapter.ResponseState(),
         )
 
-    @staticmethod
+    def _read(
+        self, request: HttpRequest, prepared: IncomingRequest
+    ) -> IncomingRequest | HttpResponse:
+        """Add the body to a request whose signature is proven.
+
+        Any other request is refused before this is called, so none of its
+        body is read here.
+        """
+        headers = prepared.headers
+        if body_hash_exempt(headers.get(adapter.CONTENT_TYPE_HEADER)):
+            return replace(prepared, body_exempt=True)
+        declared = adapter.declared_length(headers.get(adapter.CONTENT_LENGTH_HEADER))
+        if declared is not None and declared > MAX_BODY_BYTES:
+            return self._refuse_too_large()
+        if declared is None and not _buffer_chunked(request, MAX_BODY_BYTES):
+            return self._refuse_too_large()
+        try:
+            body = request.body
+        except RawPostDataException:
+            # A middleware listed earlier read the request's stream.
+            error = adapter.read_first()
+            adapter.log_refused(self.client, error)
+            return _refuse(error)
+        return replace(prepared, body=body)
+
+    def _refuse_too_large(self) -> HttpResponse:
+        error = adapter.too_large()
+        adapter.log_refused(self.client, error)
+        return _refuse(error)
+
     def _refuse_unread(
-        request: HttpRequest, prepared: IncomingRequest, error: FartherShoreError
+        self, request: HttpRequest, prepared: IncomingRequest, error: FartherShoreError
     ) -> HttpResponse:
         # Under WSGI, a small body left unread can reset the connection
         # before the caller reads the refusal.
         if prepared.body is None and not hasattr(request, "scope"):
             wsgi.drain(request.META)
+        adapter.log_refused(self.client, error)
         return _refuse(error)
 
     @staticmethod
-    def _attach(request: HttpRequest, context: Context) -> None:
+    def _attach(request: HttpRequest, context: Context, prepared: IncomingRequest) -> None:
         _strip(request)
         setattr(request, _ATTRIBUTE, context)
+        setattr(request, _RESPONSE_ATTRIBUTE, prepared.response)
 
     @staticmethod
     def _finish(response: Any, context: Context, prepared: IncomingRequest) -> Any:
@@ -299,19 +421,22 @@ class FartherShoreMiddleware:
             response.headers[name] = value
         return response
 
-    def _webhook_body(self, request: HttpRequest) -> bytes | HttpResponse:
+    @staticmethod
+    def _webhook_body(request: HttpRequest) -> bytes | None:
+        """Return the body of a delivery, or ``None`` when it is over the limit."""
         if request.method != _POST:
             return b""
         declared = adapter.declared_length(_describe(request)[2].get(adapter.CONTENT_LENGTH_HEADER))
         if declared is not None and declared > adapter.WEBHOOK_MAX_BODY_BYTES:
-            return _json(*adapter.payload_too_large())
-        return request.body
+            return None
+        if declared is None and not _buffer_chunked(request, adapter.WEBHOOK_MAX_BODY_BYTES):
+            wsgi.drain_chunked_webhook(request.META)
+            return None
+        body: bytes = request.body
+        return body
 
     def _webhook_response(
-        self, request: HttpRequest, handle: Callable[[bytes], Any]
+        self, request: HttpRequest, handle: Callable[[bytes | None], Any]
     ) -> HttpResponse:
-        body = self._webhook_body(request)
-        if isinstance(body, HttpResponseBase):
-            return body
-        answer = handle(body)
+        answer = handle(self._webhook_body(request))
         return _json(answer.status, adapter.json_body(answer.body), dict(answer.headers))
