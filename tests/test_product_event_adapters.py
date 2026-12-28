@@ -1,4 +1,4 @@
-"""Analytics survive each framework's real response-header mapping."""
+"""An event is sent on its own call behind each framework's real adapter."""
 
 import json
 import logging
@@ -16,7 +16,7 @@ def track_on_report(monkeypatch: Any, request: Any) -> None:
     original = Context.report
 
     def report(ctx: Context, *usage: Any) -> Any:
-        ctx._track("report.exported", {"title": "Café 東京 😀"}, dedupe_key="adapter")
+        ctx.track("report.exported", {"title": "Café 東京 😀"}, dedupe_key="adapter")
         if not request.param:
             return original(ctx, *usage)
         return None
@@ -26,10 +26,9 @@ def track_on_report(monkeypatch: Any, request: Any) -> None:
 
 def check(headers: Any, secret: str) -> None:
     text = headers["x-fs-metering"]
-    assert all(ord(char) <= 126 for char in text)
     payload = json.loads(text)
-    assert payload["eventsVersion"] == 1
-    assert payload["events"][0]["properties"] == {"title": "Café 東京 😀"}
+    # The response carries the usage and nothing of the event.
+    assert "events" not in payload and "eventsVersion" not in payload
     assert payload["measurements"][0]["values"] == {"calls": 1}
     assert headers["x-fs-metering-sig"] == _wire.hmac_base64url(text.encode(), secret)
 
@@ -52,13 +51,12 @@ def test_product_events_adapter_round_trip(
     fs = platform.client()
     try:
         exercise_adapter(framework, platform, fs, check_response)
+        assert fs.flush(5)
         assert platform.reports == []
-        expected_warnings = []
-        if analytics_only:
-            expected_warnings.append(
-                "analytics events were not sent: use events.sign and events.send "
-                "for responses without in-band usage."
-            )
-        assert caplog.messages == expected_warnings
+        # With usage on the response or without, the event went on its own call.
+        assert [(event.name, event.properties) for event in platform.tracked] == [
+            ("report.exported", {"title": "Café 東京 😀"})
+        ]
+        assert caplog.messages == []
     finally:
         fs.close()

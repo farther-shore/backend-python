@@ -24,7 +24,8 @@ def compact(value: Any, *, ascii_only: bool = False) -> str:
             raise ValueError("Use finite JSON numbers.")
         if value == 0:
             return "0"
-        text = repr(value)
+        # The number itself: a subclass such as NumPy's prints its own name around it.
+        text = float.__repr__(value)
         if 1e-6 <= abs(value) < 1e21:
             return _fixed_number(text)
         mantissa, _, exponent = text.partition("e")

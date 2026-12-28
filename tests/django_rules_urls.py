@@ -33,6 +33,7 @@ def echo(request: HttpRequest) -> JsonResponse:
 def boom(request: HttpRequest) -> JsonResponse:
     context = get_context(request)
     assert context is not None
+    context.track("import.failed", {"reason": "timeout"})
     context.report(CALL)
     raise RuntimeError("the view failed")
 
@@ -40,6 +41,7 @@ def boom(request: HttpRequest) -> JsonResponse:
 async def boom_async(request: HttpRequest) -> JsonResponse:
     context = get_context(request)
     assert context is not None
+    await context.track_async("import.failed", {"reason": "timeout"})
     context.report(CALL)
     raise RuntimeError("the view failed")
 

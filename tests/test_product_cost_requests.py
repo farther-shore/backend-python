@@ -51,15 +51,16 @@ def test_pending_costs_ride_later_usage_and_every_stamp_resends_all(
     ctx._cost("inference.tokens", quantities=quantities, model="Café 東京 😀", dedupe_key="retry")
     quantities["tokens"] = 999
     assert state._pending == {}
-    ctx._track("a")
+    ctx.track("a")
     ctx.report(Usage(meter="calls", values={"calls": 3}))
     ctx._cost("inference.tokens", quantities={"tokens": 1}, dedupe_key="retry")
-    ctx._track("b")
+    ctx.track("b")
     ctx.report(Usage(meter="calls", values={"calls": 2}))
     headers = state.start()
     payload = json.loads(headers["x-fs-metering"])
     assert payload["measurements"] == [{"meter": "calls", "values": {"calls": 5}}]
-    assert [event["name"] for event in payload["events"]] == ["a", "b"]
+    # The events of the request are not on the response.
+    assert "events" not in payload
     assert len(payload["costs"]) == 2
     assert payload["costs"][0]["quantities"] == {"tokens": 2}
     assert payload["costs"][0]["id"] == payload["costs"][1]["id"]
@@ -158,22 +159,16 @@ def test_cost_failed_sink_is_atomic_and_does_not_poison_next_stamp(
     assert [cost["category"] for cost in payload["costs"]] == ["b"]
 
 
-@pytest.mark.parametrize("kind", ["events", "costs"])
-def test_finish_settles_pending_analytics_before_a_concurrent_report_stamps(
-    platform: Any, client: Any, clock: Any, caplog: Any, kind: str
+def test_finish_settles_pending_costs_before_a_concurrent_report_stamps(
+    platform: Any, client: Any, clock: Any, caplog: Any
 ) -> None:
     import threading
 
     caplog.set_level(logging.WARNING, logger="farthershore_backend")
     ctx, state = context(platform, client, clock)
-    name = "warn_costs"
-    if kind == "events":
-        ctx._track("first")
-        name = "warn_unsent"
-    else:
-        ctx._cost("first", quantities={"tokens": 1})
+    ctx._cost("first", quantities={"tokens": 1})
     analytics = ctx._reporter._analytics
-    original = getattr(analytics, name)
+    original = analytics.warn_costs
     racer = threading.Thread(target=lambda: ctx.report(Usage(meter="calls", values={"calls": 3})))
     blocked: list[bool] = []
 
@@ -183,11 +178,11 @@ def test_finish_settles_pending_analytics_before_a_concurrent_report_stamps(
         blocked.append(racer.is_alive())
         original()
 
-    setattr(analytics, name, clear_while_a_report_races)
+    analytics.warn_costs = clear_while_a_report_races
     ctx.finish()
     racer.join(5)
     assert blocked == [True]
     payload = json.loads(state.start()["x-fs-metering"])
-    assert kind not in payload
+    assert "costs" not in payload
     assert payload["measurements"] == [{"meter": "calls", "values": {"calls": 3}}]
-    assert len(caplog.messages) == 1
+    assert caplog.messages == [WARNING]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from ._errors import ReportError, UsageError
 from ._usage import (
@@ -39,6 +39,7 @@ class StreamMeter:
         self._totals: dict[str, dict[str, int]] = {}
         self._dims: dict[str, str] | None = None
         self._units: dict[str, str] | None = None
+        self._properties: dict[str, str | bool] = {}
         self._done = False
         self._result: ReportResult | None = None
         self._error: Exception | None = None
@@ -59,6 +60,9 @@ class StreamMeter:
 
     def add(self, usage: Usage) -> None:
         """Accumulate usage.
+
+        ``properties`` describe the whole stream: a later value replaces an
+        earlier one of the same name.
 
         Raises:
             UsageError: The usage is malformed, its ``dims`` differ from usage
@@ -102,6 +106,8 @@ class StreamMeter:
                 self._units = units
             elif usage.units_consumed is not None:
                 self._units = _sum_units(self._units, usage.units_consumed)
+            if isinstance(usage.properties, Mapping):
+                self._properties.update(usage.properties)
 
     def end(self) -> ReportResult:
         """Report everything added so far, once.
@@ -148,11 +154,20 @@ class StreamMeter:
                 return None
             self._done = True
             usage = [
-                Usage(meter=meter, values=values, dims=self._dims or None)
+                Usage(
+                    meter=meter,
+                    values=values,
+                    dims=self._dims or None,
+                    properties=self._properties or None,
+                )
                 for meter, values in self._totals.items()
             ]
             if self._units is not None:
-                usage.append(Usage(units_consumed=self._units))
+                # With no measurement to carry them, the reporter warns of the properties.
+                unmeasured = None
+                if not usage:
+                    unmeasured = self._properties
+                usage.append(Usage(units_consumed=self._units, properties=unmeasured))
             return usage
 
     def _complete(self, run: Callable[[], ReportResult]) -> ReportResult:

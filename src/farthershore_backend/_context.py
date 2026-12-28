@@ -18,10 +18,11 @@ from ._warnings import _safe_warn
 class Context:
     """A request the gateway signed and this SDK verified.
 
-    It says who the caller is and reports what the request used. The
-    middleware attaches one to every request it lets through. It can be
-    handed to a thread or task that outlives the handler, to report usage for
-    work finished later. Its attributes are read-only.
+    It says who the caller is, reports what the request used, and tracks what
+    happened for analytics. The middleware attaches one to every request it
+    lets through. It can be handed to a thread or task that outlives the
+    handler, to report usage for work finished later. Its attributes are
+    read-only.
 
     Attributes:
         environment: The environment the request was made in.
@@ -38,7 +39,7 @@ class Context:
             created again.
         report_url: Where usage for this customer is reported. Save it with
             work that outlives the request, for
-            :meth:`Client.report_background_usage`.
+            :meth:`Client.report_background_usage` and :meth:`Client.track`.
         principal: The verified caller, or ``None`` when the request carried
             none. :func:`require_principal` refuses such a request and
             returns a :class:`CallerContext`, whose principal is never
@@ -213,15 +214,60 @@ class Context:
         """
         return self._reporter.report(usage)
 
-    def _track(
+    def track(
         self,
         name: str,
         properties: Properties | None = None,
         *,
+        at: datetime | int | None = None,
         dedupe_key: str | None = None,
-        at: int | None = None,
     ) -> None:
-        self._reporter.track(name, properties, dedupe_key=dedupe_key, at=at)
+        """Record that something happened for this customer, for analytics.
+
+        Events are for analytics only: they are never billed and need no
+        declaration in the business::
+
+            ctx.track("report.exported", {"format": "pdf", "pages": 12})
+
+        This never raises, so it cannot break a request. An event that cannot
+        be recorded is dropped, and a logged warning says why.
+
+        The SDK sends the event to Farther Shore in the background. Your
+        response never waits for it, and nothing about the response changes
+        what becomes of the event. On a host that freezes your code once it
+        has answered, call :meth:`Client.flush` in a ``finally`` before the
+        handler returns.
+
+        Args:
+            name: What happened, in lowercase words joined by dots, such as
+                ``"report.exported"``.
+            properties: Up to 8 values that describe it: text of up to 64
+                bytes on one line, numbers and bools, under names of lowercase
+                letters, digits and ``_``. One that cannot be stored is left
+                out with a logged warning, and the event is still recorded.
+            at: When it happened, if not now: a datetime with a time zone, or
+                milliseconds since 1970.
+            dedupe_key: Your name for this event, as text, the same on every
+                retry: the same name and key for the same customer records it
+                once. Two customers can use the same key. An empty key is no
+                key. Pass ``at`` with it, so that a retry on a later day is
+                not counted again on that day.
+        """
+        self._reporter.record(name, properties, at=at, dedupe_key=dedupe_key)
+
+    async def track_async(
+        self,
+        name: str,
+        properties: Properties | None = None,
+        *,
+        at: datetime | int | None = None,
+        dedupe_key: str | None = None,
+    ) -> None:
+        """Like :meth:`track`, for code that awaits each call it makes.
+
+        Neither waits for the platform, so either is safe on the event loop.
+        """
+        self._reporter.record(name, properties, at=at, dedupe_key=dedupe_key)
 
     def _cost(
         self,

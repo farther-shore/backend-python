@@ -5,7 +5,7 @@ from __future__ import annotations
 import email.utils
 import uuid
 from collections.abc import Callable
-from datetime import UTC
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from . import _names, _wire
@@ -56,12 +56,7 @@ class PostStreamDelivery:
                 "this request carries no subscription, so usage reported after the response "
                 "starts cannot be attributed; report before the response starts"
             )
-        try:
-            metering = self._metering()
-        except FartherShoreError as error:
-            raise ReportError(str(error)) from error
-        if not metering.enabled:
-            raise ReportError("metering is not enabled")
+        metering = self.require_metering()
         meters = meter_totals(measurements)
         self._check_limits(metering, meters)
         event: dict[str, Any] = {
@@ -70,6 +65,17 @@ class PostStreamDelivery:
             "nonce": str(uuid.uuid4()),
             "meters": meters,
         }
+        # Who the request was for, its route and plan, and when the usage was
+        # reported (the same on every retry), so that it appears in analytics.
+        # A request that names no customer names none of them.
+        if signed.subscriber_id:
+            event["subscriberId"] = signed.subscriber_id
+            if context.route_id:
+                event["routeId"] = context.route_id
+            if signed.compiled_plan_id:
+                event["compiledPlanId"] = signed.compiled_plan_id
+            reported = datetime.fromtimestamp(self._now(), tz=UTC).replace(tzinfo=None)
+            event["occurredAt"] = reported.isoformat(timespec="milliseconds") + "Z"
         if units is not None:
             event["unitsConsumed"] = units
         if measurements:
@@ -82,6 +88,21 @@ class PostStreamDelivery:
         if not endpoint.startswith(("http://", "https://")):
             endpoint = self._api_url + endpoint
         self.send(endpoint, metering.credential, body, lambda _: None)
+
+    def require_metering(self) -> Metering:
+        """Return the metering configuration of a backend that may report.
+
+        Raises:
+            ReportError: Metering is not enabled, or the configuration could
+                not be loaded.
+        """
+        try:
+            metering = self._metering()
+        except FartherShoreError as error:
+            raise ReportError(str(error)) from error
+        if not metering.enabled:
+            raise ReportError("metering is not enabled")
+        return metering
 
     def send(
         self, endpoint: str, credential: str, body: bytes, read: Callable[[HTTPResponse], _Answer]

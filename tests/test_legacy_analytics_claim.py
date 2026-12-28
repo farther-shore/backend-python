@@ -15,12 +15,12 @@ from test_frameworks import BODY
 LEGACY = Caller(
     {**CALLER.claims, "capabilities": ["events-v1", "costs-v1"], "futureClaim": {"v": 1}}
 )
+# Each event goes on its own call; costs have no such call and are dropped.
 WARNINGS = [
-    "analytics events were not sent: use events.sign and events.send "
-    "for responses without in-band usage.",
     "analytics costs were not sent: use events.sign and events.send "
     "for responses without in-band usage.",
 ]
+TRACKED = ["report.exported", "report.exported"]
 
 
 def analytics(ctx: Context) -> None:
@@ -30,7 +30,7 @@ def analytics(ctx: Context) -> None:
     assert ctx.signed_context.claims["capabilities"] == ["events-v1", "costs-v1"]
     assert ctx.signed_context.claims["futureClaim"] == {"v": 1}
     for _ in range(2):
-        ctx._track("report.exported")
+        ctx.track("report.exported")
         ctx._cost("inference.tokens", quantities={"tokens": 1})
 
 
@@ -57,10 +57,11 @@ def test_legacy_analytics_claim_verified_core(caplog: Any) -> None:
         no_metering(state.start())
         ctx.finish()
         ctx.finish()
+        assert fs.flush(5)
         assert caplog.messages == WARNINGS
-        assert ctx._reporter._analytics.events == []
         assert ctx._reporter._analytics.costs == []
         assert platform.reports == []
+        assert [event.name for event in platform.tracked] == TRACKED
 
 
 @pytest.mark.parametrize("framework", FRAMEWORKS)
@@ -92,8 +93,9 @@ def test_legacy_analytics_claim_verified_adapter(
         # Each adapter has already finished; repeating finish must not warn again.
         seen[0].finish()
         seen[0].finish()
-        assert seen[0]._reporter._analytics.events == []
         assert seen[0]._reporter._analytics.costs == []
+        assert fs.flush(5)
         assert caplog.messages == WARNINGS
+        assert [event.name for event in platform.tracked] == TRACKED
     finally:
         fs.close()

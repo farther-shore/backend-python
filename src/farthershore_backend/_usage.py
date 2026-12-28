@@ -12,9 +12,11 @@ from . import _names, _wire
 from . import _vocabulary as v
 from ._errors import ReportError, UsageError
 from ._product_events import Properties, compact
+from ._properties import MAX_PROPERTY_BYTES, keep_storable, storable_text
 from ._request_analytics import RequestAnalytics
-from ._vocabulary import PRODUCT_EVENTS_VERSION, ErrorCode, Transport
-from ._warnings import _defer_warnings, _safe_warn
+from ._track import record_event
+from ._vocabulary import ErrorCode, Transport
+from ._warnings import _defer_warnings, _safe_warn, quoted
 
 MEASUREMENTS_VERSION = 1
 _MAX_UNITS_ENTRIES = 16
@@ -52,6 +54,17 @@ Measurement = dict[str, Any]
 _METER = "meter"
 _VALUES = "values"
 _DIMS = "dims"
+_PROPERTIES = "properties"
+_MAX_PROPERTIES = 3
+_UNMEASURED_PROPERTIES = (
+    "a usage report left out its properties: they describe a measurement, so they need "
+    "a meter and values. The usage was reported."
+)
+_TOO_MANY_PROPERTIES = (
+    f"a request's usage left out its properties: with them it needs more than {_MAX_MEASUREMENTS} "
+    "measurements, one for each meter and set of properties. Give properties fewer different "
+    "values. The usage was reported."
+)
 Deliver = Callable[[list[Measurement], "dict[str, str] | None"], None]
 
 
@@ -75,6 +88,13 @@ class Usage:
         dims: The catalog entry the values were produced under, such as
             ``{"model": "fast"}``. Every measurement on one request shares
             one set.
+        properties: Text or booleans that describe the measurement for
+            analytics only, such as ``{"region": "eu", "cached": True}``. They
+            need a meter and values, need no declaration and never change what
+            a call costs. A measurement carries up to 3, a name is lowercase
+            letters, digits and ``_``, and text is up to 64 bytes on one line.
+            One that does not fit is left out with a logged warning, and the
+            usage is still reported.
         units_consumed: What the request consumed of the business's usage
             unit, keyed by unit, as exact decimal strings such as
             ``{"credits": "7.5"}``. Set it alone, or alongside a measurement,
@@ -87,12 +107,13 @@ class Usage:
     meter: str | None = None
     values: Mapping[str, int] | None = None
     dims: Mapping[str, str] | None = None
+    properties: Mapping[str, str | bool] | None = None
     units_consumed: Mapping[str, str] | None = None
 
     def __post_init__(self) -> None:
         # Keep a read-only copy of each map, so the report that was validated
         # is the one sent, even if the caller changes its own dict later.
-        for name in ("values", "dims", "units_consumed"):
+        for name in ("values", "dims", "properties", "units_consumed"):
             value = getattr(self, name)
             if isinstance(value, Mapping):
                 object.__setattr__(self, name, MappingProxyType(dict(value)))
@@ -195,6 +216,32 @@ def _validate_measurement(usage: Usage) -> Measurement:
     return measurement
 
 
+def _with_properties(
+    measurement: Measurement, given: object, on_warn: Callable[[str], None] | None
+) -> Measurement:
+    """Add the properties analytics can store, in name order, and warn about the others."""
+    kept, dropped = keep_storable(given, _MAX_PROPERTIES, storable_text)
+    if dropped:
+        names = ", ".join(map(quoted, dropped))
+        _safe_warn(
+            on_warn,
+            f"a usage report left out what analytics cannot store: properties {names}. "
+            f"A measurement carries up to {_MAX_PROPERTIES}; a name is "
+            'lowercase letters, digits and "_", a value is a boolean or up to '
+            f"{MAX_PROPERTY_BYTES} bytes of text on one line. The usage was reported.",
+        )
+    if not kept:
+        return measurement
+    return {**measurement, _PROPERTIES: kept}
+
+
+def _warn_unmeasured(given: object, on_warn: Callable[[str], None] | None) -> None:
+    """Warn when an entry with no measurement carries properties: they are not sent."""
+    if given is None or (isinstance(given, Mapping) and not given):
+        return
+    _safe_warn(on_warn, _UNMEASURED_PROPERTIES)
+
+
 def _validate_units(units: Mapping[str, str]) -> None:
     if not units:
         raise UsageError(
@@ -255,23 +302,39 @@ def _dims_of(measurement: Measurement) -> dict[str, str]:
     return dims
 
 
-def merge(measurements: Sequence[Measurement]) -> list[Measurement]:
-    """Combine a request's measurements into one per meter, summing its measures."""
-    merged: dict[str, Measurement] = {}
+def merge(
+    measurements: Sequence[Measurement], on_warn: Callable[[str], None] | None
+) -> list[Measurement]:
+    """Combine measurements of one meter and one set of properties, summing its measures.
+
+    Properties are for analytics only, so they never cost a report its usage:
+    when they split it into more measurements than a request may carry, they are
+    left out with a warning.
+    """
+    merged = _grouped(measurements)
+    if len(merged) > _MAX_MEASUREMENTS:
+        merged = _grouped([{key: m[key] for key in m if key != _PROPERTIES} for m in measurements])
+        if len(merged) > _MAX_MEASUREMENTS:
+            raise UsageError(
+                ErrorCode.INVALID_METER_VALUE,
+                f"one request may report at most {_MAX_MEASUREMENTS} meters",
+            )
+        _safe_warn(on_warn, _TOO_MANY_PROPERTIES)
+    return merged
+
+
+def _grouped(measurements: Sequence[Measurement]) -> list[Measurement]:
+    merged: dict[tuple[Any, ...], Measurement] = {}
     for measurement in measurements:
-        existing = merged.get(measurement[_METER])
+        identity = (measurement[_METER], *sorted(measurement.get(_PROPERTIES, {}).items()))
+        existing = merged.get(identity)
         if existing is None:
-            merged[measurement[_METER]] = {**measurement, _VALUES: dict(measurement[_VALUES])}
+            merged[identity] = {**measurement, _VALUES: dict(measurement[_VALUES])}
             continue
         values = existing[_VALUES]
         for measure, value in measurement[_VALUES].items():
             values[measure] = values.get(measure, 0) + value
         existing[_VALUES] = dict(sorted(values.items()))
-    if len(merged) > _MAX_MEASUREMENTS:
-        raise UsageError(
-            ErrorCode.INVALID_METER_VALUE,
-            f"one request may report at most {_MAX_MEASUREMENTS} meters",
-        )
     return list(merged.values())
 
 
@@ -321,6 +384,9 @@ class Reporter:
         response: ResponseHeaders | None,
         deliver: Deliver,
         submit: Callable[[Callable[[], Any]], Future[Any]],
+        submit_event: Callable[[Callable[[], Any]], Future[Any]],
+        post_events: Callable[[list[dict[str, Any]]], None],
+        subscriber_id: str,
         on_warn: Callable[[str], None] | None = None,
     ) -> None:
         self._secret_key = secret_key
@@ -331,7 +397,10 @@ class Reporter:
         self._on_warn = on_warn
         self.submit = submit
         self._lock = threading.Lock()
-        self._analytics = RequestAnalytics(self, on_warn)
+        # `submit_event` starts `post_events`, which sends a tracked event on its
+        # own call: not `submit`, so that an event never queues in front of usage.
+        # `subscriber_id` is the request's customer, whose own a dedupe key is.
+        self._analytics = RequestAnalytics(self, on_warn, post_events, submit_event, subscriber_id)
         self._stamped: list[Measurement] = []
         self._stamped_units: dict[str, str] | None = None
         self._phase = "open"
@@ -361,6 +430,7 @@ class Reporter:
             if entry.units_consumed is not None:
                 unit_maps.append(entry.units_consumed)
             if entry._units_only():
+                _warn_unmeasured(entry.properties, self._on_warn)
                 continue
             measurement = _validate_measurement(entry)
             if measurements and _dims_of(measurements[0]) != _dims_of(measurement):
@@ -368,41 +438,51 @@ class Reporter:
                     ErrorCode.INVALID_METER_VALUE,
                     "one report carries one set of dims: report each set on its own request",
                 )
-            measurements.append(measurement)
+            measurements.append(_with_properties(measurement, entry.properties, self._on_warn))
         units = _sum_units(*unit_maps)
-        measurements = merge(measurements)
-        meter_totals(measurements)
+        # A warning says the usage was reported, so it waits until that is true
+        # and the lock is free. A report that fails raises instead.
+        with _defer_warnings() as warnings:
+            measurements = merge(measurements, self._on_warn)
+            meter_totals(measurements)
+            with self._lock:
+                step = self._take(measurements, units)
+        for sink, message in warnings:
+            _safe_warn(sink, message)
+        return step
 
-        with self._lock:
-            if self._stamp(measurements, units):
-                return ReportResult(Transport.RESPONSE_HEADERS)
-            if self._phase == "finalized":
-                raise ReportError(
-                    "this request already delivered its usage after the response started; "
-                    "pass every Usage to one report call, or use the stream meter"
-                )
-            if self._stamped or self._stamped_units is not None:
-                raise ReportError(
-                    "this request already reported on the response headers; report all of a "
-                    "request's usage before the response starts"
-                )
-            if self._phase == "post_stream_pending":
-                if self._pending_measurements and any(
-                    _dims_of(self._pending_measurements[0]) != _dims_of(m) for m in measurements
-                ):
-                    raise ReportError("one post-stream batch carries one set of dims")
-                combined = merge([*self._pending_measurements, *measurements])
-                meter_totals(combined)
-                combined_units = _sum_units(self._pending_units, units)
-                self._pending_measurements = combined
-                self._pending_units = combined_units
-            else:
-                self._pending_result = Future()
-                self._pending_measurements = measurements
-                self._pending_units = units
-                self._transition("enqueue")
-            result = self._pending_result
-
+    def _take(
+        self, measurements: list[Measurement], units: dict[str, str] | None
+    ) -> ReportResult | Callable[[], ReportResult]:
+        """Stamp the usage or queue it for delivery. The caller holds the lock."""
+        if self._stamp(measurements, units):
+            return ReportResult(Transport.RESPONSE_HEADERS)
+        if self._phase == "finalized":
+            raise ReportError(
+                "this request already delivered its usage after the response started; "
+                "pass every Usage to one report call, or use the stream meter"
+            )
+        if self._stamped or self._stamped_units is not None:
+            raise ReportError(
+                "this request already reported on the response headers; report all of a "
+                "request's usage before the response starts"
+            )
+        if self._phase == "post_stream_pending":
+            if self._pending_measurements and any(
+                _dims_of(self._pending_measurements[0]) != _dims_of(m) for m in measurements
+            ):
+                raise ReportError("one post-stream batch carries one set of dims")
+            combined = merge([*self._pending_measurements, *measurements], self._on_warn)
+            meter_totals(combined)
+            combined_units = _sum_units(self._pending_units, units)
+            self._pending_measurements = combined
+            self._pending_units = combined_units
+        else:
+            self._pending_result = Future()
+            self._pending_measurements = measurements
+            self._pending_units = units
+            self._transition("enqueue")
+        result = self._pending_result
         return lambda: self._flush(result)
 
     def _flush(self, result: Future[ReportResult]) -> ReportResult:
@@ -441,7 +521,6 @@ class Reporter:
         with self._lock:
             had = bool(self._stamped) or self._stamped_units is not None
             self._analytics.costs = []
-            self._analytics.events = []
             self._stamped, self._stamped_units = [], None
             self._transition("discard")
             return had
@@ -460,40 +539,48 @@ class Reporter:
         dedupe_key: str | None = None,
         at: int | None = None,
     ) -> None:
-        """Accumulate analytics on this request."""
+        """Start sending an event on its own call, whatever becomes of the response.
+
+        Raises:
+            ProductEventError: The event is malformed.
+        """
         self._analytics.track(name, properties, dedupe_key=dedupe_key, at=at)
+
+    def record(
+        self,
+        name: str,
+        properties: object = None,
+        *,
+        at: object = None,
+        dedupe_key: str | None = None,
+    ) -> None:
+        """Track an event for a builder: never raises, and warns of what it leaves out."""
+        record_event(self.track, self._on_warn, name, properties, at=at, dedupe_key=dedupe_key)
 
     def cost(self, category: str, **options: Any) -> None:
         """Accumulate costs on this request."""
         self._analytics.cost(category, **options)
 
-    def stamp_analytics(
-        self,
-        prepare: Callable[[], tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]],
-    ) -> bool:
-        """Own analytics preparation, phase checking and commit under the response lock."""
+    def stamp_analytics(self, prepare: Callable[[], list[dict[str, Any]]]) -> bool:
+        """Own cost preparation, phase checking and commit under the response lock."""
         with self._lock:
-            events, costs = prepare()
+            costs = prepare()
             try:
                 if not self.headers_open():
                     return False
-                if self._phase != "open" and not self._stamp([], None, events=events, costs=costs):
+                if self._phase != "open" and not self._stamp([], None, costs=costs):
                     return False
             except Exception:
                 return False
-            if events is not None:
-                self._analytics.events = events
-            if costs is not None:
-                self._analytics.costs = costs
+            self._analytics.costs = costs
             return True
 
     def finish(self) -> None:
-        """Warn once if response completion leaves pending analytics unsent."""
-        # Settle under the lock: a concurrent stamp must never see analytics
+        """Warn once if response completion leaves pending costs unsent."""
+        # Settle under the lock: a concurrent stamp must never see costs
         # this finish is about to clear. Builder warnings run after release.
         with self._lock, _defer_warnings() as warnings:
             if self._phase != "stamped":
-                self._analytics.warn_unsent()
                 self._analytics.warn_costs()
             self._transition("finish")
         for sink, message in warnings:
@@ -504,7 +591,6 @@ class Reporter:
         measurements: list[Measurement],
         units: dict[str, str] | None,
         *,
-        events: list[dict[str, Any]] | None = None,
         costs: list[dict[str, Any]] | None = None,
     ) -> bool:
         """Write the request's whole usage so far onto the response headers."""
@@ -520,7 +606,7 @@ class Reporter:
             _dims_of(self._stamped[0]) != _dims_of(measurement) for measurement in measurements
         ):
             return False
-        everything = merge([*self._stamped, *measurements])
+        everything = merge([*self._stamped, *measurements], self._on_warn)
         totals = meter_totals(everything)
         all_units = _sum_units(self._stamped_units, units)
         payload: dict[str, Any] = {"method": self._method, "path": self._path}
@@ -530,14 +616,8 @@ class Reporter:
             payload["measurements"] = everything
         if all_units is not None:
             payload["unitsConsumed"] = all_units
-        all_events = self._analytics.events
-        if events is not None:
-            all_events = events
         if not everything and all_units is None:
             return False
-        if all_events:
-            payload["eventsVersion"] = PRODUCT_EVENTS_VERSION
-            payload["events"] = all_events
         all_costs = self._analytics.costs
         if costs is not None:
             all_costs = costs

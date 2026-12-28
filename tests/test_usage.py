@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -482,13 +483,24 @@ def test_post_stream_event_shape_and_signature(platform: Platform, clock: Clock)
         "requestId",
         "subscriptionId",
         "meters",
+        "subscriberId",
+        "routeId",
+        "compiledPlanId",
+        "occurredAt",
         "measurementsVersion",
         "measurements",
     ]
+    signed = context.signed_context
+    assert signed is not None
     assert event == {
         "requestId": context.request_id,
         "subscriptionId": "sub_test",
         "meters": {"tokens": 3},
+        # Who, where, on which plan and when, so that the usage appears in analytics.
+        "subscriberId": signed.subscriber_id,
+        "routeId": context.route_id,
+        "compiledPlanId": signed.compiled_plan_id,
+        "occurredAt": datetime.fromtimestamp(clock(), tz=UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
         "measurementsVersion": 1,
         "measurements": [{"meter": "tokens", "values": {"a": 1, "b": 2}, "dims": {"model": "m"}}],
     }

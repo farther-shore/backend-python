@@ -1,4 +1,4 @@
-"""Undelivered APIs cannot be imported through the public package."""
+"""Undelivered APIs cannot be imported through the public package; track is delivered."""
 
 import subprocess
 import sys
@@ -17,7 +17,11 @@ except ImportError:
     pass
 else:
     raise AssertionError("events is publicly importable")
-assert not hasattr(farthershore_backend.Context, "track")
+assert callable(farthershore_backend.Context.track)
+assert callable(farthershore_backend.Context.track_async)
+assert callable(farthershore_backend.Client.track)
+assert callable(farthershore_backend.Client.track_async)
+assert not hasattr(farthershore_backend.Context, "_track")
 assert not hasattr(farthershore_backend.Context, "cost")
 """,
         ],

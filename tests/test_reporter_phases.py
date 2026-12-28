@@ -14,6 +14,8 @@ from farthershore_backend._product_costs import ProductCostError
 from farthershore_backend._product_events import ProductEventError
 from farthershore_backend._usage import Reporter, ReportResult
 
+SUBSCRIBER = "sub_1"
+
 
 class Harness:
     def __init__(self) -> None:
@@ -23,6 +25,8 @@ class Harness:
         self.deliveries: list[Any] = []
         self.pending: list[Any] = []
         self.warnings: list[str] = []
+        # The events the reporter sent, each on a call of its own.
+        self.posted: list[dict[str, Any]] = []
         self.index = 0
         self.reporter = Reporter(
             secret_key="test-secret",
@@ -31,6 +35,9 @@ class Harness:
             response=self,
             deliver=lambda measurements, units: self.deliveries.append((measurements, units)),
             submit=lambda run: run(),
+            submit_event=lambda run: run(),
+            post_events=self.posted.extend,
+            subscriber_id=SUBSCRIBER,
             on_warn=lambda message: self.warnings.append(message.split()[1]),
         )
 
@@ -86,11 +93,12 @@ class Harness:
             "outcome": outcome,
             "header": bool(self.headers),
             "usage": len(payload.get("measurements", [])),
-            "events": len(payload.get("events", [])),
             "costs": len(payload.get("costs", [])),
+            "eventsPosted": len(self.posted),
             "token": n.HEADER_METERING_TOKEN in self.headers,
             "deliveries": len(self.deliveries),
-            "deliveryAnalytics": sum(
+            "deliveryAnalytics": len(payload.get("events", []))
+            + sum(
                 len(m.get("events", [])) + len(m.get("costs", []))
                 for batch, _ in self.deliveries
                 for m in batch
@@ -113,8 +121,10 @@ class Model:
         self.phase = "open"
         self.closed = False
         self.fail = False
-        self.held = {"events": 0, "costs": 0}
-        self.counts = {"usage": 0, "events": 0, "costs": 0}
+        # An event is never held: it is sent when it is tracked, in every phase.
+        self.held = 0
+        self.counts = {"usage": 0, "costs": 0}
+        self.posted = 0
         self.deliveries = 0
         self.warnings: list[str] = []
 
@@ -124,24 +134,21 @@ class Model:
             self.fail = True
         elif op in ("headers_close", "finish"):
             self.closed = True
-            if op == "finish" and self.phase != "stamped":
-                for kind in self.held:
-                    if self.held[kind]:
-                        self.warnings.append(kind)
-                        self.held[kind] = 0
-        elif op in ("track", "cost"):
-            kind = "events"
-            if op == "cost":
-                kind = "costs"
+            if op == "finish" and self.phase != "stamped" and self.held:
+                self.warnings.append("costs")
+                self.held = 0
+        elif op == "track":
+            self.posted += 1
+        elif op == "cost":
             if self.closed or self.phase not in ("open", "stamped"):
                 outcome = "invalid_batch"
             elif self.phase == "stamped" and self.fail:
                 self.fail = False
                 outcome = "invalid_batch"
             else:
-                self.held[kind] += 1
+                self.held += 1
                 if self.phase == "stamped":
-                    self.counts.update(self.held)
+                    self.counts["costs"] = self.held
         elif op == "post_stream_flush":
             if self.phase == "post_stream_pending":
                 self.phase = "finalized"
@@ -152,7 +159,7 @@ class Model:
             if not self.closed and self.phase in ("open", "stamped") and not self.fail:
                 self.phase = "stamped"
                 self.counts["usage"] += 1
-                self.counts.update(self.held)
+                self.counts["costs"] = self.held
             else:
                 if not self.closed and self.phase in ("open", "stamped"):
                     self.fail = False
@@ -165,6 +172,7 @@ class Model:
             outcome=outcome,
             header=bool(self.counts["usage"]),
             **self.counts,
+            eventsPosted=self.posted,
             token=bool(self.counts["usage"]),
             deliveries=self.deliveries,
             deliveryAnalytics=0,
@@ -189,6 +197,7 @@ def test_seeded_reporter_phase_model() -> None:
         commands = [rng.choice(ops) for _ in range(rng.randint(1, 25))]
         for op in commands:
             assert harness.step(op) == model.step(op), commands
+        assert model.posted == commands.count("track"), commands
 
 
 def test_pending_reports_share_delivery_failure() -> None:
@@ -228,6 +237,9 @@ def test_raising_logger_cannot_strand_joined_reports() -> None:
         response=harness,
         deliver=deliver,
         submit=lambda run: run(),
+        submit_event=lambda run: run(),
+        post_events=harness.posted.extend,
+        subscriber_id=SUBSCRIBER,
         on_warn=raising_warn,
     )
     first = reporter.prepare([Usage(meter="a", values={"n": 1})])
@@ -290,6 +302,9 @@ def test_stream_meter_raising_warning_preserves_joined_delivery_error(asynchrono
             response=harness,
             deliver=deliver,
             submit=pool.submit,
+            submit_event=pool.submit,
+            post_events=harness.posted.extend,
+            subscriber_id=SUBSCRIBER,
             on_warn=warn,
         )
         meter = StreamMeter(reporter, None)
@@ -330,20 +345,24 @@ def test_analytics_needs_only_behavioral_reporter_seam() -> None:
 
     from farthershore_backend._request_analytics import RequestAnalytics
 
+    stamped: list[list[dict[str, Any]]] = []
+
     class ReporterSeam:
-        def stamp_analytics(
-            self,
-            prepare: Callable[[], tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]],
-        ) -> bool:
-            events, costs = prepare()
-            assert events is not None and costs is None
+        def stamp_analytics(self, prepare: Callable[[], list[dict[str, Any]]]) -> bool:
+            stamped.append(prepare())
             return True
 
-    analytics = RequestAnalytics(ReporterSeam(), None)
+    posted: list[dict[str, Any]] = []
+    analytics = RequestAnalytics(ReporterSeam(), None, posted.extend, lambda run: run(), SUBSCRIBER)
+    # An event goes to its sender and never to the response; a cost is the reverse.
     analytics.track("a", at=1, dedupe_key="one")
+    assert [event["name"] for event in posted] == ["a"]
+    assert stamped == []
+    analytics.cost("a", quantities={"tokens": 1})
+    assert len(stamped) == 1 and len(posted) == 1
 
 
-def test_finish_waits_for_analytics_preparation_and_commit() -> None:
+def test_finish_waits_for_cost_preparation_and_commit() -> None:
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
@@ -352,14 +371,14 @@ def test_finish_waits_for_analytics_preparation_and_commit() -> None:
     release = threading.Event()
     finish_started = threading.Event()
     finished = threading.Event()
-    prepare = harness.reporter._analytics.prepare
+    create = harness.reporter._analytics._cost_factory.create
 
-    def blocked_prepare(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+    def blocked_create(*args: Any, **kwargs: Any) -> dict[str, Any]:
         entered.set()
         assert release.wait(5)
-        return prepare(*args, **kwargs)
+        return create(*args, **kwargs)
 
-    harness.reporter._analytics.prepare = blocked_prepare  # type: ignore[method-assign]
+    harness.reporter._analytics._cost_factory.create = blocked_create  # type: ignore[method-assign]
 
     def finish() -> None:
         finish_started.set()
@@ -367,13 +386,13 @@ def test_finish_waits_for_analytics_preparation_and_commit() -> None:
         finished.set()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        tracked = pool.submit(harness.reporter.track, "a")
+        costed = pool.submit(harness.reporter.cost, "a", quantities={"tokens": 1})
         assert entered.wait(5)
         completion = pool.submit(finish)
         assert finish_started.wait(5)
         assert not finished.is_set()
         release.set()
-        tracked.result(5)
+        costed.result(5)
         completion.result(5)
-    assert harness.reporter._analytics.events == []
-    assert harness.warnings == ["events"]
+    assert harness.reporter._analytics.costs == []
+    assert harness.warnings == ["costs"]

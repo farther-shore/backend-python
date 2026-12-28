@@ -59,6 +59,7 @@ def arguments(fields: dict[str, Any]) -> dict[str, Any]:
             meter=fields.get("meter"),
             values=fields.get("values"),
             dims=fields.get("dims"),
+            properties=fields.get("properties"),
             units_consumed=fields.get("unitsConsumed"),
         ),
         "source": fields["source"],

@@ -15,13 +15,13 @@ from types import TracebackType
 from typing import Any
 
 from . import _names, _signing, _verify
-from ._background_usage import BackgroundUsageReports
 from ._base_path import check_base_path, without_base_path
 from ._claims import principal_from_context
 from ._context import CallerContext, Context
 from ._delivery import PostStreamDelivery
 from ._environments import EnvironmentSelector, check_backend, selector_from
 from ._errors import FartherShoreError
+from ._events_report import EventReports
 from ._handlers import WebhookHandlers
 from ._http import HTTPClient, HTTPRequest, PooledTransport
 from ._nonce import AsyncNonceStore, MemoryNonceStore, NonceStore, RefreshLimiter
@@ -50,21 +50,25 @@ _STOPPING = "stopping"
 _INLINE_BODY_BYTES = 256 * 1024
 _HEALTH_TIMEOUT = 5.0
 _CLOSE_TIMEOUT = 30.0
+# The names of the threads that deliver usage, and of those that send events.
+# Events have their own, so that analytics never queues in front of billed usage.
+_USAGE_THREADS = "farthershore"
+_EVENT_THREADS = "farthershore-events"
 _NO_POST_STREAM = (
     "this route does not declare post-stream billing, so usage reported after the response "
     "starts is not recorded; add postStream: true to the route's metering"
 )
 
 
-class Client(WebhookHandlers, BackgroundUsageReports, SignatureChecks):
-    """Verifies requests and reports usage for one backend.
+class Client(WebhookHandlers, EventReports, SignatureChecks):
+    """Verifies requests, reports usage and tracks events for one backend.
 
     Create one at startup and share it: it is safe to use from many threads
     and tasks. Creating a client makes no network call. It loads its
     configuration on the first request; call :meth:`ready` at startup to load
     it eagerly and fail fast. Close it at shutdown, or use it as a context
-    manager (``with`` or ``async with``), so usage still being delivered is
-    not lost.
+    manager (``with`` or ``async with``), so usage and events still being
+    delivered are not lost.
 
     Every option is a keyword. Only the secret key may come from the
     environment, and only when it is not passed.
@@ -238,7 +242,7 @@ class Client(WebhookHandlers, BackgroundUsageReports, SignatureChecks):
         )
 
         self._executor_lock = threading.Lock()
-        self._executor: ThreadPoolExecutor | None = None
+        self._executors: dict[str, ThreadPoolExecutor] = {}
         self._pending: set[Future[Any]] = set()
         self._warning_pending: set[Future[None]] = set()
         self._closed = False
@@ -376,43 +380,52 @@ class Client(WebhookHandlers, BackgroundUsageReports, SignatureChecks):
             raise OSError(f"the platform answered {path} with HTTP {response.status}")
 
     def close(self, timeout: float | None = _CLOSE_TIMEOUT) -> bool:
-        """Wait for usage still being delivered, then report this process as stopping.
+        """Wait for usage and events still being delivered, then report this process as stopping.
 
         Call it after the server has stopped accepting requests. Returns
         ``False`` when ``timeout`` seconds passed with deliveries still in
         flight.
         """
         with self._executor_lock:
-            pending = set(self._pending)
-            if _active_warning() is None:
-                pending.update(self._warning_pending)
-            executor, self._executor = self._executor, None
+            executors, self._executors = self._executors, {}
             already_closed, self._closed = self._closed, True
-        _, unfinished = wait(pending, timeout=timeout)
-        if executor is not None:
+        started = time.monotonic()
+        # A send may start while this waits, so look again until none is left.
+        while pending := self._in_flight_now():
+            left = timeout
+            if timeout is not None:
+                left = max(0.0, timeout - (time.monotonic() - started))
+            if wait(pending, timeout=left).not_done:
+                break
+        for executor in executors.values():
             executor.shutdown(wait=False)
         if not already_closed:
             self._report_health(_STOPPING)
         if self._owned_http is not None:
             self._owned_http.close()
-        return not unfinished
+        return not pending
 
     async def close_async(self, timeout: float | None = _CLOSE_TIMEOUT) -> bool:
         """Like :meth:`close`, without blocking the event loop."""
         return await asyncio.to_thread(self.close, timeout)
 
     def flush(self, timeout: float | None = _CLOSE_TIMEOUT) -> bool:
-        """Wait for usage still being delivered, and leave the client open.
+        """Wait for usage and tracked events still being delivered, and leave the client open.
 
-        Call it before a handler returns on a host that freezes the process
-        between requests. Returns ``False`` when ``timeout`` seconds passed
-        with deliveries still in flight.
+        Call it in a ``finally`` before a handler returns on a host that
+        freezes your code once it has answered. It waits for what is in
+        flight when it is called, and for no response, so it is safe inside
+        a handler. Returns ``False`` when ``timeout`` seconds passed with
+        deliveries still in flight.
         """
+        return not wait(self._in_flight_now(), timeout=timeout).not_done
+
+    def _in_flight_now(self) -> set[Future[Any]]:
         with self._executor_lock:
-            pending = set(self._pending)
+            sends = set(self._pending)
             if _active_warning() is None:
-                pending.update(self._warning_pending)
-        return not wait(pending, timeout=timeout).not_done
+                sends |= self._warning_pending
+        return {send for send in sends if not send.done()}
 
     async def flush_async(self, timeout: float | None = _CLOSE_TIMEOUT) -> bool:
         """Like :meth:`flush`, without blocking the event loop."""
@@ -516,6 +529,10 @@ class Client(WebhookHandlers, BackgroundUsageReports, SignatureChecks):
         if post_stream_routes is not None and checked.route_id not in post_stream_routes:
             warning = _NO_POST_STREAM
         context: Context
+        # Empty when the request names no customer: it has none to record an event for.
+        subscriber_id = ""
+        if checked.signed is not None:
+            subscriber_id = checked.signed.subscriber_id
 
         def deliver(measurements: list[Measurement], units: dict[str, str] | None) -> None:
             self._delivery.deliver(context, measurements, units)
@@ -544,6 +561,9 @@ class Client(WebhookHandlers, BackgroundUsageReports, SignatureChecks):
                 deliver=deliver,
                 submit=self._submit,
                 on_warn=self._logger.warning,
+                submit_event=self._submit_event,
+                post_events=lambda events: self._send_request_events(context, events),
+                subscriber_id=subscriber_id,
             ),
             settle=self._settle,
             stream_warning=warning,
@@ -584,40 +604,39 @@ class Client(WebhookHandlers, BackgroundUsageReports, SignatureChecks):
         else:
             self._submit(run)
 
-    def _submit(self, work: Callable[[], Any]) -> Future[Any]:
+    def _submit_event(self, work: Callable[[], Any]) -> Future[Any]:
+        """Like :meth:`_submit`, on threads of their own: an event never delays usage."""
+        return self._submit(work, _EVENT_THREADS)
+
+    def _submit(self, work: Callable[[], Any], threads: str = _USAGE_THREADS) -> Future[Any]:
         """Run work that calls the platform in the background, and track it."""
         warning_work = _WarningWork(work)
 
         def settled(finished: Future[Any]) -> None:
-            self._forget(finished)
+            with self._executor_lock:
+                self._pending.discard(finished)
             warning_work.emit()
             with self._executor_lock:
                 self._warning_pending.discard(warning_work.done)
 
-        future: Future[Any] | None = None
+        late: ThreadPoolExecutor | None = None
         with self._executor_lock:
-            if not self._closed:
-                if self._executor is None:
-                    self._executor = ThreadPoolExecutor(
-                        max_workers=4, thread_name_prefix="farthershore"
-                    )
-                future = self._executor.submit(warning_work.run)
-                self._pending.add(future)
-                self._warning_pending.add(warning_work.done)
-        if future is not None:
-            future.add_done_callback(settled)
-            return future
-        late = ThreadPoolExecutor(max_workers=1, thread_name_prefix="farthershore-late")
-        try:
-            future = late.submit(warning_work.run)
-            future.add_done_callback(settled)
-            return future
-        finally:
-            late.shutdown(wait=False)
-
-    def _forget(self, future: Future[Any]) -> None:
-        with self._executor_lock:
-            self._pending.discard(future)
+            executor = self._executors.get(threads)
+            if self._closed:
+                # A closed client keeps no threads: this send gets one that ends with it.
+                executor = late = ThreadPoolExecutor(1, thread_name_prefix="farthershore-late")
+            elif executor is None:
+                executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix=threads)
+                self._executors[threads] = executor
+            try:
+                future = executor.submit(warning_work.run)
+            finally:
+                if late is not None:
+                    late.shutdown(wait=False)
+            self._pending.add(future)
+            self._warning_pending.add(warning_work.done)
+        future.add_done_callback(settled)
+        return future
 
     def _webhook_authorization(self, environment_id: str | None) -> Authorization:
         config = self._bootstrap.get()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
@@ -17,7 +18,7 @@ from urllib.parse import urlsplit
 from ._delivery import PostStreamDelivery
 from ._errors import UsageError
 from ._http import _HTTP, _HTTPS, HTTPResponse
-from ._usage import Usage, _validate_measurement, dumps
+from ._usage import Usage, _validate_measurement, _warn_unmeasured, _with_properties, dumps
 from ._vocabulary import BackgroundUsageStopReason, ErrorCode
 
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -60,6 +61,7 @@ class BackgroundUsageReports:
 
     _delivery: PostStreamDelivery
     _secret_key: str
+    _logger: logging.Logger
     _executor_lock: threading.Lock
     _pending: set[Future[Any]]
     _submit: Callable[[Callable[[], Any]], Future[Any]]
@@ -124,6 +126,7 @@ class BackgroundUsageReports:
                 subscriber_id=subscriber_id,
                 event_id=event_id,
                 occurred_at=occurred_at,
+                on_warn=self._logger.warning,
             )
             return self._send(report_url, body)
 
@@ -144,6 +147,7 @@ class BackgroundUsageReports:
             subscriber_id=subscriber_id,
             event_id=event_id,
             occurred_at=occurred_at,
+            on_warn=self._logger.warning,
         )
         # The delivery runs to its end even if this task is cancelled.
         result: BackgroundUsageResult = await asyncio.shield(
@@ -157,7 +161,13 @@ class BackgroundUsageReports:
 
 
 def _event_body(
-    usage: Usage, *, source: str, subscriber_id: str, event_id: str, occurred_at: datetime
+    usage: Usage,
+    *,
+    source: str,
+    subscriber_id: str,
+    event_id: str,
+    occurred_at: datetime,
+    on_warn: Callable[[str], None],
 ) -> bytes:
     """Return the report's JSON body.
 
@@ -182,9 +192,12 @@ def _event_body(
     }
     if usage.units_consumed is not None:
         event["unitsConsumed"] = dict(sorted(usage.units_consumed.items()))
-    if not usage._units_only():
-        event["measurement"] = _validate_measurement(usage)
+    if usage._units_only():
+        _warn_unmeasured(usage.properties, on_warn)
+    else:
+        measurement = _validate_measurement(usage)
         _check_platform_limits(usage)
+        event["measurement"] = _with_properties(measurement, usage.properties, on_warn)
     return dumps(event)
 
 

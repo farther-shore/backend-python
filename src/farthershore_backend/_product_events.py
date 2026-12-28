@@ -7,7 +7,7 @@ import hmac
 import math
 import re
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
@@ -32,7 +32,6 @@ from ._product_analytics_id import (
     secrets as secrets,
 )
 from ._product_costs import CostFactory, json_safe_integer, validate_cost_array
-from ._warnings import _safe_warn
 from ._wire import encode_base64url, loads_strict
 
 Properties = Mapping[str, str | int | float | bool]
@@ -143,40 +142,46 @@ def validate_event(value: Any, *, batch: bool = False) -> None:
         valid_properties(value["properties"])
 
 
-def validate_envelope(value: Any, *, batch: bool = False) -> None:
-    required = {"eventsVersion", "events"}
-    count, ceiling = v.PRODUCT_EVENT_IN_BAND_COUNT, v.PRODUCT_EVENT_IN_BAND_BYTES
-    if batch:
-        required.add("issuedAt")
-        count, ceiling = v.PRODUCT_EVENT_BATCH_COUNT, v.PRODUCT_EVENT_BATCH_BYTES
-    optional: set[str] = set()
-    if batch:
-        optional = {v.COSTS, v.COSTS_VERSION}
-    exact(value, required, optional)
-    if batch:
-        if (v.COSTS in value) != (v.COSTS_VERSION in value):
-            fail(v.ProductEventErrorCode.INVALID_BATCH, "Supply costs and costsVersion together.")
-        if v.COSTS in value:
-            if json_safe_integer(value[v.COSTS_VERSION]) != v.PRODUCT_COSTS_VERSION:
-                fail(v.ProductEventErrorCode.INVALID_BATCH, "Use costsVersion 1.")
-            validate_cost_array(value[v.COSTS], v.PRODUCT_COST_BATCH_COUNT, batch=True)
+def _versioned(value: Any) -> None:
     if json_safe_integer(value["eventsVersion"]) != v.PRODUCT_EVENTS_VERSION or not isinstance(
         value["events"], list
     ):
         fail(v.ProductEventErrorCode.INVALID_BATCH, "Use eventsVersion 1 and an events array.")
-    if batch:
-        valid_time(value["issuedAt"])
-    if len(value["events"]) > count:
+
+
+def _each_event(events: list[Any], count: int, *, batch: bool) -> None:
+    if len(events) > count:
         fail(
             v.ProductEventErrorCode.TOO_MANY_EVENTS,
             f"Split into batches of at most {count} events.",
         )
-    for event in value["events"]:
+    for event in events:
         validate_event(event, batch=batch)
-    measured = value["events"]
-    if batch:
-        measured = value
-    if size(measured) > ceiling:
+
+
+def validate_reported_events(value: Any) -> None:
+    """Check the events of one report call: version 1 and at least one event."""
+    exact(value, {"eventsVersion", "events"}, set())
+    _versioned(value)
+    if not value["events"]:
+        fail(v.ProductEventErrorCode.INVALID_BATCH, "Send at least one event.")
+    _each_event(value["events"], v.PRODUCT_EVENT_REPORT_COUNT, batch=False)
+
+
+def validate_batch(value: Any) -> None:
+    """Check a signed batch of events, with the costs it may carry."""
+    exact(value, {"eventsVersion", "events", "issuedAt"}, {v.COSTS, v.COSTS_VERSION})
+    if (v.COSTS in value) != (v.COSTS_VERSION in value):
+        fail(v.ProductEventErrorCode.INVALID_BATCH, "Supply costs and costsVersion together.")
+    if v.COSTS in value:
+        if json_safe_integer(value[v.COSTS_VERSION]) != v.PRODUCT_COSTS_VERSION:
+            fail(v.ProductEventErrorCode.INVALID_BATCH, "Use costsVersion 1.")
+        validate_cost_array(value[v.COSTS], v.PRODUCT_COST_BATCH_COUNT, batch=True)
+    _versioned(value)
+    valid_time(value["issuedAt"])
+    _each_event(value["events"], v.PRODUCT_EVENT_BATCH_COUNT, batch=True)
+    ceiling = v.PRODUCT_EVENT_BATCH_BYTES
+    if size(value) > ceiling:
         fail(v.ProductEventErrorCode.EVENTS_TOO_LARGE, f"Split events to fit {ceiling} JSON bytes.")
 
 
@@ -225,8 +230,29 @@ def derive_product_event_id(name: str, dedupe_key: str) -> str:
     return derive_product_analytics_id(v.PRODUCT_EVENT_ID_DOMAIN, name, dedupe_key)
 
 
+def _customer_key(customer: str | None, dedupe_key: str) -> str:
+    """Return what an event id is derived from: the customer's own key.
+
+    The same key for two customers names two events, so the id is derived from
+    the customer's subscriber id, a line feed (U+000A) and the key.
+    """
+    # A key that is not text is left for the derivation to refuse.
+    if customer is None or not isinstance(dedupe_key, str):
+        return dedupe_key
+    return f"{customer}\n{dedupe_key}"
+
+
 class EventFactory(MonotonicIdFactory):
-    """ULID state owned by one request or batch, protected by its caller."""
+    """ULID state owned by one request or batch, protected by its caller.
+
+    ``customer`` is the subscriber id the tracked events are about. ``track``
+    passes it, on a request and with none, so a dedupe key is that customer's
+    own. A signed batch names a customer on each event and passes none.
+    """
+
+    def __init__(self, customer: str | None = None) -> None:
+        super().__init__()
+        self._customer = customer
 
     def create(
         self,
@@ -241,12 +267,15 @@ class EventFactory(MonotonicIdFactory):
         event: dict[str, Any] = {"name": name}
         if properties is not None:
             valid_properties(properties)
-            event["properties"] = dict(properties)
         if at is not None:
             valid_time(at)
             event["at"] = at
-        if dedupe_key is not None:
-            event_id = derive_product_event_id(name, dedupe_key)
+        # Every SDK writes an event's keys in one order: id, name, at, properties.
+        if properties is not None:
+            event["properties"] = dict(properties)
+        # An empty key is no key: the event gets an id of its own.
+        if dedupe_key is not None and dedupe_key != "":
+            event_id = derive_product_event_id(name, _customer_key(self._customer, dedupe_key))
         else:
             try:
                 event_id = self.next_id()
@@ -276,7 +305,7 @@ class SignedProductEventsBatch:
 
 def sign_body(body: str, *, secret_key: str) -> SignedProductEventsBatch:
     """Sign an already serialized batch without changing its bytes."""
-    validate_envelope(loads_strict(body), batch=True)
+    validate_batch(loads_strict(body))
     if not isinstance(secret_key, str) or not secret_key:
         fail(v.ProductEventErrorCode.INVALID_BATCH, "Provide a nonempty secret_key in code.")
     key = Ed25519PrivateKey.from_private_bytes(usage_signing_seed(secret_key))
@@ -397,35 +426,3 @@ def send(
         ) from error
     validate_response(value)
     return dict(value)
-
-
-class RequestEvents:
-    """Keep pending request analytics and their warning separate from usage state."""
-
-    def __init__(self, on_warn: Callable[[str], None] | None) -> None:
-        self.events: list[dict[str, Any]] = []
-        self._on_warn = on_warn
-        self._factory = EventFactory()
-
-    def prepare(
-        self, name: str, properties: Properties | None, dedupe_key: str | None, at: int | None
-    ) -> list[dict[str, Any]]:
-        """Validate the next snapshot without changing the pending events."""
-        event = self._factory.create(name, properties, dedupe_key=dedupe_key, at=at)
-        events = [*self.events, event]
-        validate_envelope({"eventsVersion": v.PRODUCT_EVENTS_VERSION, "events": events})
-        return events
-
-    def warn_unsent(self) -> None:
-        """Warn at most once; a logger failure must not break the response."""
-        if not self.events:
-            return
-        self.events = []
-        self._warn("events")
-
-    def _warn(self, kind: str) -> None:
-        _safe_warn(
-            self._on_warn,
-            f"analytics {kind} were not sent: use events.sign and events.send "
-            "for responses without in-band usage.",
-        )

@@ -24,7 +24,7 @@ def test_product_cost_contract_cases(case: Any) -> None:
         if schema == "inBand":
             pc.validate_envelope(case["input"])
         elif schema == "batch":
-            pe.validate_envelope(case["input"], batch=True)
+            pe.validate_batch(case["input"])
         elif schema == "response":
             pe.validate_response(case["input"])
         elif schema == "batchCost":

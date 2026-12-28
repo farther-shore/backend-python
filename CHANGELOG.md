@@ -2,6 +2,53 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+### Added
+
+- `ctx.track("report.exported", {"format": "pdf", "pages": 12})` records that
+  something happened, for analytics. Events are never billed and need no
+  declaration. An event takes up to 8 properties (text of up to 64 bytes on
+  one line, numbers and bools, NumPy's included), and optionally `at` (a
+  datetime with a time zone, or milliseconds since 1970) and `dedupe_key`,
+  which is text: the same name and key for the same customer records the event
+  once, two customers can use the same key, and an empty key is no key. With a
+  `dedupe_key`, pass `at` too, so that a retry on a later day is not counted
+  again on that day.
+  It never raises: what cannot be recorded is left out with one logged
+  warning. A name in a warning is in quotes, on one line and cut to 64
+  characters, so it cannot break a log line. The SDK sends the event to
+  Farther Shore in the background. Your response never waits for it, and an
+  event tracked before a handler fails is still sent. Events are sent on
+  threads of their own, so they never delay usage.
+  `await ctx.track_async(...)` is the same call for async code.
+- `fs.track(subscriber_id=..., report_url=..., name=...)` and
+  `await fs.track_async(...)` record an event with no request, such as from a
+  background job, beside `fs.report_background_usage()`. They never raise and
+  need no startup call.
+- `FakePlatform.tracked` lists the events a backend tracked, for your tests:
+  flush the client, then read it. Each is a
+  `farthershore_backend.testing.TrackedEvent` that names its customer
+  (`subscriber_id`) and, when a request tracked it, the request
+  (`request_id`). An event is listed once however often it was sent.
+- `Usage(properties=...)` takes up to three values, each a boolean or text of
+  up to 64 bytes on one line, that describe a measurement for analytics. They
+  are never rated and need no declaration. One that cannot be stored, or that
+  comes with `units_consumed` alone and so with no measurement to describe, is
+  left out with a logged warning. So are all of a request's properties when they
+  would split its usage into more than 50 measurements. The usage is still
+  reported.
+
+### Changed
+
+- `fs.flush()` and `await fs.flush_async()` also wait for tracked events, and
+  wait only for what is in flight when they are called. Call one in a `finally`
+  before a handler returns on a host that freezes your code once it has
+  answered, so that a handler that fails still delivers.
+- Usage reported after the response has started names the request's customer,
+  route and plan, and when it was reported, so that it appears in analytics on
+  the right day and plan even when it is retried.
+
 ## [0.4.0] - 2026-12-27
 
 This release verifies the signatures the platform sends today. Earlier versions

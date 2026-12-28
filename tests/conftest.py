@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -141,3 +142,25 @@ def client(platform: Platform, clock: Clock) -> Client:
 @pytest.fixture(autouse=True)
 def quiet_logs(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.CRITICAL, logger="farthershore_backend")
+
+
+class Collected(logging.Handler):
+    """Keeps each logged message in a list a test can compare."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+@pytest.fixture
+def warnings(caplog: pytest.LogCaptureFixture) -> Iterator[list[str]]:
+    """The warnings the SDK logged, as a list that grows while the test runs."""
+    caplog.set_level(logging.WARNING, logger="farthershore_backend")
+    collected = Collected()
+    logger = logging.getLogger("farthershore_backend")
+    logger.addHandler(collected)
+    yield collected.messages
+    logger.removeHandler(collected)

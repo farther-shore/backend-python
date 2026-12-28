@@ -91,6 +91,17 @@ def test_refuse_raises_what_is_not_a_refusal() -> None:
 
 
 # --- Usage is dropped when the framework answers a failure with its own 500 ---
+# --- and the events the handler tracked before it failed are still sent -----
+
+
+def failed_import_was_tracked_once(platform: FakePlatform, fs: Any) -> bool:
+    """Whether the one event a failed handler tracked reached the platform, on its own."""
+    assert fs.flush(5)
+    (event,) = platform.tracked
+    assert (event.name, event.properties) == ("import.failed", {"reason": "timeout"})
+    assert event.subscriber_id == "org-1"
+    assert event.request_id
+    return True
 
 
 def test_flask_drops_usage_reported_before_an_unhandled_exception() -> None:
@@ -99,13 +110,15 @@ def test_flask_drops_usage_reported_before_an_unhandled_exception() -> None:
     from farthershore_backend.flask import FartherShore, get_context
 
     platform = FakePlatform()
+    fs = platform.client()
     app = Flask(__name__)
-    FartherShore(app, client=platform.client())
+    FartherShore(app, client=fs)
 
     @app.get("/boom")
     def boom() -> Any:
         context = get_context()
         assert context is not None
+        context.track("import.failed", {"reason": "timeout"})
         context.report(CALL)
         raise RuntimeError("the view failed")
 
@@ -120,6 +133,7 @@ def test_flask_drops_usage_reported_before_an_unhandled_exception() -> None:
     failed = client.get("/boom", headers=platform.sign("GET", "/boom", caller=CALLER))
     assert failed.status_code == 500
     assert platform.header_usage(failed.headers) is None
+    assert failed_import_was_tracked_once(platform, fs)
     served = client.get("/fine", headers=platform.sign("GET", "/fine", caller=CALLER))
     assert platform.header_usage(served.headers) == {"calls": {"calls": 1}}
     assert platform.reports == []
@@ -136,6 +150,7 @@ def rules_platform() -> Any:
 
 
 def test_django_drops_usage_reported_before_an_unhandled_exception(rules_platform: Any) -> None:
+    from django.conf import settings
     from django.test import Client
 
     platform = rules_platform
@@ -144,6 +159,7 @@ def test_django_drops_usage_reported_before_an_unhandled_exception(rules_platfor
     assert failed.status_code == 500
     assert platform.header_usage(failed.headers) is None
     assert platform.reports == []
+    assert failed_import_was_tracked_once(platform, settings.FARTHERSHORE_CLIENT)
 
 
 def test_django_refuses_a_body_a_middleware_read_first(rules_platform: Any) -> None:
@@ -169,6 +185,7 @@ def test_django_refuses_a_body_a_middleware_read_first(rules_platform: Any) -> N
 def test_django_drops_usage_reported_before_an_unhandled_exception_under_asgi(
     rules_platform: Any,
 ) -> None:
+    from django.conf import settings
     from django.test import AsyncClient
 
     platform = rules_platform
@@ -182,6 +199,7 @@ def test_django_drops_usage_reported_before_an_unhandled_exception_under_asgi(
     failed = asyncio.run(call())
     assert failed.status_code == 500
     assert platform.header_usage(failed.headers) is None
+    assert failed_import_was_tracked_once(platform, settings.FARTHERSHORE_CLIENT)
 
 
 def test_litestar_drops_usage_reported_before_an_unhandled_exception() -> None:
@@ -191,11 +209,13 @@ def test_litestar_drops_usage_reported_before_an_unhandled_exception() -> None:
     from farthershore_backend.litestar import FartherShore, FartherShoreMiddleware, get_context
 
     platform = FakePlatform()
+    fs = platform.client()
 
     @get("/boom")
     async def boom(request: Request[Any, Any, Any]) -> dict[str, bool]:
         context = get_context(request)
         assert context is not None
+        await context.track_async("import.failed", {"reason": "timeout"})
         context.report(CALL)
         raise RuntimeError("the route failed")
 
@@ -205,12 +225,13 @@ def test_litestar_drops_usage_reported_before_an_unhandled_exception() -> None:
 
     app = FartherShoreMiddleware(
         Litestar([boom, broken], plugins=[FartherShore()], openapi_config=None),
-        client=platform.client(),
+        client=fs,
     )
     with TestClient(app, raise_server_exceptions=False) as client:
         failed = client.get("/boom", headers=platform.sign("GET", "/boom", caller=CALLER))
         assert failed.status_code == 500
         assert platform.header_usage(failed.headers) is None
+        assert failed_import_was_tracked_once(platform, fs)
         broken_response = client.get("/broken", headers=platform.sign("GET", "/broken"))
         assert broken_response.status_code == 500
         assert ErrorCode.INVALID_CONFIGURATION not in broken_response.text
@@ -222,8 +243,9 @@ def test_quart_drops_usage_reported_before_an_unhandled_exception() -> None:
     from farthershore_backend.quart import FartherShore, get_context
 
     platform = FakePlatform()
+    fs = platform.client()
     app = Quart(__name__)
-    extension = FartherShore(client=platform.client())
+    extension = FartherShore(client=fs)
     extension.init_app(app)
     assert app.extensions["farthershore"] is extension
 
@@ -231,6 +253,7 @@ def test_quart_drops_usage_reported_before_an_unhandled_exception() -> None:
     async def boom() -> Any:
         context = get_context()
         assert context is not None
+        await context.track_async("import.failed", {"reason": "timeout"})
         context.report(CALL)
         raise RuntimeError("the view failed")
 
@@ -242,6 +265,7 @@ def test_quart_drops_usage_reported_before_an_unhandled_exception() -> None:
     failed = asyncio.run(call())
     assert failed.status_code == 500
     assert platform.header_usage(failed.headers) is None
+    assert failed_import_was_tracked_once(platform, fs)
 
 
 # --- Usage can be delivered before a handler returns -----------------------

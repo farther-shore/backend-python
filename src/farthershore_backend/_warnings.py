@@ -1,10 +1,30 @@
 """Isolation boundary for builder warning code."""
 
+import json
+import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from threading import local
 
 _pending = local()
+_MAX_NAME_CHARS = 64
+# What JSON leaves as it is and a log would still break a line on or fail to write.
+_UNPRINTED = re.compile("[\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+
+
+def quoted(name: object) -> str:
+    """Return a name a builder supplied, for a warning.
+
+    It is in double quotes, on one line, and cut to its first 64 characters.
+    """
+    text = str(name)
+    if len(text) > _MAX_NAME_CHARS:
+        text = f"{text[:_MAX_NAME_CHARS]}…"
+    return _UNPRINTED.sub(_escaped, json.dumps(text, ensure_ascii=False))
+
+
+def _escaped(character: re.Match[str]) -> str:
+    return f"\\u{ord(character[0]):04x}"
 
 
 def _safe_warn(sink: Callable[..., None] | None, message: str, *args: object) -> None:

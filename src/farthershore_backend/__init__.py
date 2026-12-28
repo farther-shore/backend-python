@@ -3,7 +3,8 @@
 Farther Shore's gateway authenticates a business's customers, enforces their
 plans, and forwards each request to the business's own backend with a
 signature. This package runs in that backend. It verifies every request, says
-who the caller is, and reports what the request used.
+who the caller is, reports what the request used, and tracks what happened
+for analytics.
 
 It is not the platform SDK, which manages a business through the Farther
 Shore API. A minimal ASGI backend::

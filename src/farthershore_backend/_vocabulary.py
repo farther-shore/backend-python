@@ -286,6 +286,12 @@ PRODUCT_EVENTS_KEY_ID = "x-fs-events-key-id"
 PRODUCT_EVENTS_SIGNATURE = "x-fs-events-signature"
 PRODUCT_EVENTS_CONTENT_TYPE = "content-type"
 PRODUCT_EVENTS_JSON = "application/json"
+# The keys of the body an event is sent in.
+EVENTS: Final = "events"
+EVENTS_VERSION: Final = "eventsVersion"
+SUBSCRIBER_ID: Final = "subscriberId"
+# What one tracked event stores, as event-properties.json has it.
+MAX_EVENT_PROPERTIES: Final = 8
 # ECMAScript String.trim whitespace, matching the wire contract's key/customer rules.
 PRODUCT_EVENT_WHITESPACE = (
     "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
@@ -335,8 +341,7 @@ CODE: Final = "code"
 MESSAGE: Final = "message"
 
 # Product analytics validation limits, pinned to the shared vocabulary.
-PRODUCT_EVENT_IN_BAND_COUNT = 20
-PRODUCT_EVENT_IN_BAND_BYTES = 8192
+PRODUCT_EVENT_REPORT_COUNT = 20
 PRODUCT_EVENT_BATCH_COUNT = 500
 PRODUCT_EVENT_BATCH_BYTES = 262144
 PRODUCT_EVENT_NAME_CHARS = 64

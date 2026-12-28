@@ -54,8 +54,7 @@ def test_analytics_limits_match() -> None:
     from farthershore_backend import _vocabulary as v
 
     assert VOCABULARY["analyticsLimits"]["productEvents"] == {
-        "inBandCount": v.PRODUCT_EVENT_IN_BAND_COUNT,
-        "inBandBytes": v.PRODUCT_EVENT_IN_BAND_BYTES,
+        "reportCount": v.PRODUCT_EVENT_REPORT_COUNT,
         "batchCount": v.PRODUCT_EVENT_BATCH_COUNT,
         "batchBytes": v.PRODUCT_EVENT_BATCH_BYTES,
         "nameChars": v.PRODUCT_EVENT_NAME_CHARS,

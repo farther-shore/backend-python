@@ -2,8 +2,8 @@
 
 A :class:`FakePlatform` stands in for Farther Shore. It serves the
 configuration the SDK loads, signs requests and webhooks the way the platform
-does under a root of its own, and records the usage the backend reports.
-Nothing touches the network::
+does under a root of its own, and records the usage the backend reports and
+the events it tracks. Nothing touches the network::
 
     from farthershore_backend.testing import FakePlatform, member
 
@@ -37,6 +37,8 @@ from . import _names, _signing, _wire
 from ._client import Client
 from ._http import HTTPRequest, HTTPResponse
 from ._platform import BOOTSTRAP_PATH, Environment
+from ._testing_answers import error, reply, usage_of
+from ._testing_events import Tracked, TrackedEvent, is_events_report
 from ._testing_keys import PlatformKeys
 from ._vocabulary import EnvironmentKind, ErrorCode, SubjectKind, WebhookEventType
 
@@ -45,6 +47,7 @@ __all__ = [
     "FakePlatform",
     "Report",
     "SignedWebhook",
+    "TrackedEvent",
     "member",
     "service",
 ]
@@ -161,6 +164,7 @@ class FakePlatform:
         self._keys = PlatformKeys(signing_seed)
         self._lock = threading.Lock()
         self._reports: list[Report] = []
+        self._events = Tracked()
         self._fail = 0
         self._previews: list[Environment] = []
         self._served: tuple[Environment, ...] | None = None
@@ -239,8 +243,21 @@ class FakePlatform:
         with self._lock:
             return list(self._reports)
 
+    @property
+    def tracked(self) -> list[TrackedEvent]:
+        """The events the backend tracked, as they arrived.
+
+        An event a request tracked is sent in the background: call ``flush``
+        on the client first. Each event goes on a call of its own, so two
+        tracked by one request can arrive in either order. Each names its
+        customer and, when a request tracked it, the request. An event is
+        listed once per id, as the platform counts it: tracking the same name
+        and ``dedupe_key`` for the same customer again adds nothing.
+        """
+        return self._events.listed()
+
     def fail_next_reports(self, count: int) -> None:
-        """Make the next ``count`` usage deliveries fail with HTTP 503."""
+        """Make the next ``count`` deliveries of usage or events fail with HTTP 503."""
         with self._lock:
             self._fail = count
 
@@ -373,6 +390,12 @@ class FakePlatform:
         Keyed by meter and then by measure. ``None`` when the response
         carries none, or its signature does not match.
         """
+        payload = self._header_payload(headers)
+        if payload is None:
+            return None
+        return usage_of(payload.get("measurements", []))
+
+    def _header_payload(self, headers: Mapping[str, str]) -> dict[str, Any] | None:
         found = {name.lower(): value for name, value in headers.items()}
         payload = found.get(_names.HEADER_METERING)
         if (
@@ -382,7 +405,8 @@ class FakePlatform:
             != _wire.hmac_base64url(payload.encode(), self.secret_key)
         ):
             return None
-        return _usage_of(json.loads(payload).get("measurements", []))
+        loaded: dict[str, Any] = json.loads(payload)
+        return loaded
 
     def sign_webhook(
         self,
@@ -475,29 +499,29 @@ class FakePlatform:
         path = urlsplit(request.url).path
         headers = {name.lower(): value for name, value in request.headers.items()}
         if headers.get(_names.LOWER_AUTHORIZATION) != _names.BEARER + self.secret_key:
-            return _json(401, _error(ErrorCode.INVALID_TOKEN.value, "unknown secret key"))
+            return reply(401, error(ErrorCode.INVALID_TOKEN.value, "unknown secret key"))
         if path == BOOTSTRAP_PATH:
             return self._answer_bootstrap(request.body or b"{}")
         if path in (_REPORTS_PATH, _METERING_PATH):
             return self._receive_report(headers, request.body or b"")
         if path in ("/v1/runtime/health", "/v1/runtime/drift"):
-            return _json(200, {"ok": True})
-        return _json(404, _error("not_found", "no such endpoint"))
+            return reply(200, {"ok": True})
+        return reply(404, error("not_found", "no such endpoint"))
 
     def _answer_bootstrap(self, body: bytes) -> HTTPResponse:
         target = json.loads(body).get("target")
         if target is None:
-            return _json(200, self._bootstrap())
+            return reply(200, self._bootstrap())
         label = self._labelled(target["environment"])
         if label is None or target["backend"] not in (self.backend_id, self.backend_slug):
-            return _json(404, _error("target_not_found", "no such backend in that environment"))
+            return reply(404, error("target_not_found", "no such backend in that environment"))
         answer = self._bootstrap()
         answer["environment"] = {
             **answer["environment"],
             "id": label.id,
             "epoch": self.environment_epoch,
         }
-        return _json(200, answer)
+        return reply(200, answer)
 
     def _labelled(self, name: str) -> Environment | None:
         if name == EnvironmentKind.PRODUCTION.value:
@@ -548,28 +572,39 @@ class FakePlatform:
         with self._lock:
             if self._fail > 0:
                 self._fail -= 1
-                return _json(503, _error("unavailable", "try again"))
+                return reply(503, error("unavailable", "try again"))
         if headers.get(_names.HEADER_METERING_SIGNATURE) != _wire.hmac_base64url(
             body, self.secret_key
         ):
-            return _json(
-                422, _error("attestation_signature_invalid", "the usage signature does not match")
+            return reply(
+                422, error("attestation_signature_invalid", "the usage signature does not match")
             )
         try:
             event = json.loads(body)
+            if is_events_report(event):
+                return self._receive_events(event)
+            # Late usage may name these for analytics, never as nothing.
+            for named in ("subscriberId", "routeId", "compiledPlanId", "occurredAt"):
+                if named in event and not (isinstance(event[named], str) and event[named]):
+                    raise ValueError(named)
             report = Report(
                 request_id=event["requestId"],
                 subscription_id=event["subscriptionId"],
-                usage=_usage_of(event.get("measurements", [])),
+                usage=usage_of(event.get("measurements", [])),
                 units_consumed=event.get("unitsConsumed"),
             )
         except (ValueError, KeyError, TypeError, AttributeError):
-            return _json(400, _error("invalid_metering_event", "the event is malformed"))
+            return reply(400, error("invalid_metering_event", "the event is malformed"))
         if not report.usage and not report.units_consumed:
-            return _json(422, _error("post_stream_usage_empty", "the event reports no usage"))
+            return reply(422, error("post_stream_usage_empty", "the event reports no usage"))
         with self._lock:
             self._reports.append(report)
-        return _json(202, {"ok": True})
+        return reply(202, {"ok": True})
+
+    def _receive_events(self, report: Mapping[str, Any]) -> HTTPResponse:
+        if not self._events.receive(report):
+            return reply(422, error("report_invalid", "the events are malformed"))
+        return reply(202, {"accepted": True})
 
 
 _PRODUCTION_LABEL = Environment(
@@ -588,25 +623,3 @@ def _label(environment: Environment) -> dict[str, Any]:
         "kind": environment.kind,
         "branch": environment.branch,
     }
-
-
-def _usage_of(measurements: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, int]]:
-    """Sum measurements per meter and measure, as the platform does."""
-    usage: dict[str, dict[str, int]] = {}
-    for measurement in measurements:
-        values = usage.setdefault(measurement["meter"], {})
-        for measure, value in measurement["values"].items():
-            values[measure] = values.get(measure, 0) + value
-    return usage
-
-
-def _error(code: str, message: str) -> dict[str, Any]:
-    return {"error": {"code": code, "message": message}}
-
-
-def _json(status: int, body: Mapping[str, Any]) -> HTTPResponse:
-    return HTTPResponse(
-        status=status,
-        headers={_names.LOWER_CONTENT_TYPE: _names.JSON},
-        body=json.dumps(body).encode(),
-    )

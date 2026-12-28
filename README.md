@@ -196,6 +196,13 @@ ctx.report(Usage(meter="model_usage", values={"input_tokens": 1200, "output_toke
 - `values` are the measures you observed, as non-negative integers.
 - `dims` select a catalog entry, such as `{"model": "fast"}`, when the meter is
   priced by one.
+- `properties` break usage down in analytics by something you do not price by,
+  such as `{"region": "eu", "cached": True}`. They are booleans or text of up
+  to 64 bytes on one line, up to 3 on a measurement, and need no declaration.
+  They need a `meter` and `values`: beside `units_consumed` alone they are left
+  out with a logged warning. A request carries up to 50 measurements, one for
+  each meter and set of properties. Past that, the properties are left out with
+  a logged warning and the usage is still reported.
 - `units_consumed` reports consumption of your business's usage unit directly,
   as exact decimal strings, for routes whose cost the backend decides.
 
@@ -323,6 +330,85 @@ only stop when a report is answered, so report often.
 `occurred_at`: the same `event_id` never counts twice. Any other status is a
 refusal: keep the report and fix its cause first.
 In async code, await `report_background_usage_async`.
+
+### Analytics events
+
+Usage is what you bill. An event is anything else worth counting: an export, a
+search, a failed import. Track it from a handler and chart it later. Events are
+never billed and need no declaration in your business.
+
+```python
+caller.track("report.exported", {"format": "pdf", "pages": 12})
+```
+
+A name is lowercase words joined by dots. The properties describe the event:
+up to 8 values, each a number, a boolean or up to 64 bytes of text on one line,
+under names of lowercase letters, digits and `_`. A NumPy number or boolean is
+stored as the plain value it holds. Group and filter by text; sum numbers.
+
+`track` can never break a request. It returns `None` and never raises: an event
+or a property that cannot be recorded is left out, and a warning in your logs
+says which and why. The SDK sends the event to Farther Shore in the background.
+Your response never waits for it, and an event tracked before a handler fails
+is still sent. In an `async def` handler, `await caller.track_async(...)` is
+the same call. On a host that freezes your code once it has answered, call
+`fs.flush()` in a `finally` before the handler returns, or
+`await fs.flush_async()` in async code: see [Serverless](#serverless).
+
+Two keywords are optional:
+
+```python
+caller.track(
+    "invoice.paid",
+    {"plan": "pro"},
+    dedupe_key=str(invoice.id),  # a retried request records the event once
+    at=invoice.paid_at,  # when it happened
+)
+```
+
+- `dedupe_key` is your name for this event, the same on every retry: the same
+  name and key for the same customer records it once. Two customers can use
+  the same key. The key is text, so pass an id that is a number as
+  `str(invoice.id)`: with a key that is not text the event is dropped, and a
+  warning says so.
+- `at` is when the event happened: a `datetime` with a time zone, such as
+  `datetime.now(timezone.utc)`, or a whole number of milliseconds since 1970.
+  A `datetime` without a time zone drops the event, and a warning says so.
+  Leave `at` out and the event is recorded as happening now. With a
+  `dedupe_key`, pass `at` too, so that a retry on a later day is not counted
+  again on that day.
+
+Work with no request behind it, such as a nightly job, tracks with `fs.track`
+and the customer you saved, as background usage does:
+
+```python
+fs.track(
+    subscriber_id=job.subscriber_id,  # caller.signed_context.subscriber_id
+    report_url=job.report_url,  # caller.report_url
+    name="export.finished",
+    properties={"format": "csv", "rows": 1200},
+    dedupe_key=str(job.id),  # a retried job records the event once
+    at=job.finished_at,
+)
+```
+
+`fs.track` returns once Farther Shore has answered. In async code,
+`await fs.track_async(...)` takes the same keywords.
+
+Only events from production are kept. A preview's events are discarded
+without a warning, so that test traffic stays out of your charts. A breakdown
+or a filter by a property hides groups with fewer than five customers.
+
+An event appears in analytics about a minute after it is tracked in
+production:
+
+```sh
+farthershore analytics catalog fields my-business
+farthershore analytics query my-business --metric "event_count(name=report.exported)" --by property.format --grain none --last 7d
+```
+
+The first command lists every event and property you sent, each with a query
+that charts it.
 
 ## Webhooks
 
@@ -1134,6 +1220,25 @@ def test_create_widget():
     assert platform.header_usage(response.headers) == {"widgets": {"created": 1}}
 ```
 
+To check what a handler tracked, flush the client, then read the fake
+platform's tracked events:
+
+```python
+def test_export_is_tracked():
+    platform = FakePlatform()
+    fs = platform.client()
+    client = create_app(fs).test_client()
+
+    headers = platform.sign("POST", "/v1/reports/export", caller=member("org_1", "mem_1"))
+    client.post("/v1/reports/export", headers=headers)
+
+    fs.flush()
+    (event,) = platform.tracked
+    assert event.name == "report.exported"
+    assert event.properties == {"format": "pdf", "pages": 12}
+    assert event.subscriber_id == "org_1"
+```
+
 - `sign` returns the headers the gateway adds; send them unchanged with any
   test client. Sign as a service account with `service(...)`, or with no
   caller by leaving `caller` out.
@@ -1141,6 +1246,11 @@ def test_create_widget():
   it takes the same options as `Client` and trusts the fake platform's root. A
   client you build yourself needs `trusted_roots=platform.trusted_roots`.
 - `platform.reports` holds usage delivered after a response started.
+- `platform.tracked` is a list of `TrackedEvent`: an event's `name`,
+  `properties`, `id` and `at`, its customer as `subscriber_id` and, when a
+  request tracked it, that request as `request_id`. An event is listed once
+  however often it was sent, as analytics counts it. Two events from one
+  request are sent separately and can arrive in either order.
 - `platform.sign_webhook(WebhookEventType.SUBSCRIPTION_CREATED, data)` builds a
   signed webhook delivery.
 - `platform.preview("staging")` and `platform.production` sign for an
@@ -1306,12 +1416,14 @@ use the server's per-worker hook.
 A host that freezes the process between requests (AWS Lambda, and anything
 else that scales to zero) breaks one assumption: that work started during a
 request can finish after it. Usage sent in the response's headers is not
-affected. Usage delivered after the response has started is: streamed usage,
-a late `report`, and background usage are delivered by a background thread,
-and a frozen process delivers nothing.
+affected. Everything else is: streamed usage, a late `report`, background
+usage and every tracked event are delivered by a background thread, and a
+frozen process delivers nothing.
 
-`fs.flush()` waits for those deliveries and leaves the client open. Call it
-before the handler returns:
+On a host that freezes your code once it has answered, call `fs.flush()` before
+the handler returns. It waits for the deliveries in flight when it is called
+and leaves the client open. Call it in a `finally`, so that a handler that
+fails still delivers its usage and events:
 
 ```python
 from mangum import Mangum
@@ -1320,9 +1432,10 @@ asgi = Mangum(app, lifespan="off")
 
 
 def handler(event, context):
-    response = asgi(event, context)
-    fs.flush()
-    return response
+    try:
+        return asgi(event, context)
+    finally:
+        fs.flush()
 ```
 
 - `flush(timeout=30.0)` returns `False` if deliveries were still in flight when

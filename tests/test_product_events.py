@@ -15,18 +15,22 @@ from farthershore_backend import _product_events as pe
 from farthershore_backend._product_events import ProductEventError
 from farthershore_backend._usage import dumps
 from farthershore_backend._vocabulary import ProductEventErrorCode as C
+from test_reporter_phases import Harness
+from test_track import Recorder
 from test_usage import verified
 
 VECTORS = load("product-events.json")
+VALIDATORS = {
+    "report": pe.validate_reported_events,
+    "batch": pe.validate_batch,
+    "response": pe.validate_response,
+}
 
 
 @pytest.mark.parametrize("case", VECTORS["cases"], ids=lambda c: c["name"])
 def test_product_event_contract_cases(case: Any) -> None:
     def validate() -> None:
-        if case["schema"] == "response":
-            pe.validate_response(case["input"])
-        else:
-            pe.validate_envelope(case["input"], batch=case["schema"] == "batch")
+        VALIDATORS[case["schema"]](case["input"])
 
     if case["valid"]:
         validate()
@@ -37,7 +41,7 @@ def test_product_event_contract_cases(case: Any) -> None:
         assert str(error.value)
     if "expectedBytes" in case:
         measured = case["input"]
-        if case["schema"] == "inBand":
+        if case["schema"] == "report":
             measured = measured["events"]
         assert pe.size(measured) == case["expectedBytes"]
 
@@ -88,75 +92,39 @@ def test_product_event_header_escapes_del_and_surrogates() -> None:
     assert all(byte <= 126 for byte in dumps(value))
 
 
-def test_track_and_report_share_response(platform: Any, client: Any, clock: Any) -> None:
+def test_track_and_report_do_not_share_the_response(platform: Any, client: Any, clock: Any) -> None:
     ctx, state = verified(platform, client, clock)
     props = {"label": "Café 😀"}
-    ctx._track("report.exported", props, dedupe_key="retry", at=0)
+    ctx.track("report.exported", props, dedupe_key="retry", at=0)
     props["label"] = "changed"
     ctx.report(Usage(meter="calls", values={"calls": 1}))
-    ctx._track("report.exported", dedupe_key="retry")
+    ctx.track("report.viewed")
     headers = state.start()
     payload = json.loads(headers["x-fs-metering"])
-    assert payload["eventsVersion"] == 1
-    assert payload["events"][0]["properties"]["label"] == "Café 😀"
-    assert payload["events"][0]["at"] == 0
-    assert payload["events"][0]["id"] == payload["events"][1]["id"]
+    # The response carries the usage and no event.
+    assert "events" not in payload and "eventsVersion" not in payload
     assert len(payload["measurements"]) == 1
     assert headers["x-fs-metering-sig"] == _wire.hmac_base64url(
         headers["x-fs-metering"].encode(), platform.secret_key
     )
+    assert client.flush(5)
+    # Each event went on a call of its own, as it was when it was tracked.
+    first, second = sorted(platform.tracked, key=lambda event: event.name)
+    assert (first.name, first.properties, first.at) == ("report.exported", {"label": "Café 😀"}, 0)
+    assert second.name == "report.viewed"
+    assert platform.count("/_fs/usage/reports") == 2
     assert platform.reports == []
-    with pytest.raises(ProductEventError, match="headers are closed"):
-        ctx._track("report.exported")
 
 
-def test_track_count_atomic_failure(platform: Any, client: Any, clock: Any) -> None:
-    ctx, state = verified(platform, client, clock)
-    for _ in range(20):
-        ctx._track("a")
-    with pytest.raises(ProductEventError) as error:
-        ctx._track("a")
-    assert error.value.code == C.TOO_MANY_EVENTS
-    ctx.report(Usage(meter="calls", values={"calls": 1}))
-    assert len(json.loads(state.start()["x-fs-metering"])["events"]) == 20
-
-
-def test_track_byte_boundary_atomic_failure(platform: Any, client: Any, clock: Any) -> None:
-    ctx, state = verified(platform, client, clock)
-    case = next(c for c in VECTORS["cases"] if c["name"] == "inband-bytes-8192")
-    # ULIDs have fixed length, so generated IDs preserve the exact byte boundary.
-    for event in case["input"]["events"]:
-        ctx._track(event["name"], event.get("properties"), at=event.get("at"))
-    assert pe.size(ctx._reporter._analytics.events) == 8192
-    with pytest.raises(ProductEventError) as error:
-        ctx._track("a")
-    assert error.value.code == C.EVENTS_TOO_LARGE
-    ctx.report(Usage(meter="calls", values={"calls": 1}))
-    assert pe.size(json.loads(state.start()["x-fs-metering"])["events"]) == 8192
-
-
-def test_track_discard_and_no_response(platform: Any, client: Any, clock: Any) -> None:
-    ctx, state = verified(platform, client, clock)
-    ctx._track("a")
-    ctx.discard()
-    ctx.report(Usage(meter="calls", values={"calls": 1}))
-    assert "events" not in json.loads(state.start()["x-fs-metering"])
-    ctx, _ = verified(platform, client, clock, response=None)
-    with pytest.raises(ProductEventError, match=r"events\.sign"):
-        ctx._track("a")
-
-
-def test_ulids_monotonic_and_concurrent(
-    platform: Any, client: Any, clock: Any, monkeypatch: Any
-) -> None:
+def test_ulids_are_distinct_when_tracked_concurrently(monkeypatch: Any) -> None:
     monkeypatch.setattr(pe.time, "time_ns", lambda: 1750000000000000000)
-    ctx, state = verified(platform, client, clock)
+    harness = Harness()
     with ThreadPoolExecutor(max_workers=4) as executor:
-        list(executor.map(lambda _: ctx._track("a"), range(20)))
-    ctx.report(Usage(meter="calls", values={"calls": 1}))
-    ids = [e["id"] for e in json.loads(state.start()["x-fs-metering"])["events"]]
-    assert ids == sorted(set(ids))
-    assert len(ids) == 20
+        list(executor.map(lambda _: harness.reporter.track("a"), range(20)))
+    ids = [event["id"] for event in harness.posted]
+    assert len(set(ids)) == 20
+    # One clock reading: the ids differ only in the part that counts up.
+    assert len({event_id[:10] for event_id in ids}) == 1
 
 
 @pytest.mark.parametrize(
@@ -313,33 +281,17 @@ def test_events_only_preserves_post_stream_delivery(
 
     caplog.set_level(logging.WARNING, logger="farthershore_backend")
     ctx, state = verified(platform, client, clock)
-    ctx._track("a")
+    ctx.track("a")
     assert state.start() == {}
     ctx.finish()
     ctx.finish()
     assert ctx.report(Usage(meter="calls", values={"calls": 3})).transport == "post_stream"
     assert len(platform.reports) == 1
-    assert len(caplog.messages) == 1
-    assert "analytics events" in caplog.messages[0]
-    with pytest.raises(ProductEventError, match=r"events\.sign"):
-        ctx._track("b")
-
-
-def test_pending_events_ride_later_in_band_usage_without_capability(
-    platform: Any, client: Any, clock: Any, caplog: Any
-) -> None:
-    import logging
-
-    caplog.set_level(logging.WARNING, logger="farthershore_backend")
-    ctx, state = verified(platform, client, clock)
-    ctx._track("a")
-    assert state._pending == {}
-    ctx.report(Usage(meter="calls", values={"calls": 3}))
-    ctx._track("b")
-    payload = json.loads(state.start()["x-fs-metering"])
-    assert [event["name"] for event in payload["events"]] == ["a", "b"]
-    assert payload["measurements"] == [{"meter": "calls", "values": {"calls": 3}}]
-    ctx.finish()
+    ctx.track("b")
+    assert client.flush(5)
+    # The events went on their own calls, once each, and usage was untouched.
+    assert sorted(event.name for event in platform.tracked) == ["a", "b"]
+    assert len(platform.reports) == 1
     assert caplog.messages == []
 
 
@@ -354,11 +306,11 @@ def test_tracking_after_post_stream_matches_usage_only_delivery(
         state.start()
         assert ctx.report(Usage(meter="calls", values={"calls": 3})).transport == "post_stream"
         if track:
-            with pytest.raises(ProductEventError, match=r"events\.sign"):
-                ctx._track("a")
-            with pytest.raises(ProductEventError, match=r"events\.send"):
-                ctx._track("b")
+            ctx.track("a")
+            ctx.track("b")
         ctx.finish()
+    assert client.flush(5)
+    assert sorted(event.name for event in platform.tracked) == ["a", "b"]
     assert len(platform.reports) == 2
     assert platform.reports[0].usage == platform.reports[1].usage
     assert platform.reports[0].units_consumed == platform.reports[1].units_consumed
@@ -372,13 +324,16 @@ def test_unsent_analytics_logger_failure_does_not_break_response(
         raise RuntimeError("logger failed")
 
     monkeypatch.setattr(client._logger, "warning", fail)
+    platform.fail["/_fs/usage/reports"] = HTTPResponse(status=422, body=b"{}")
     ctx, state = verified(platform, client, clock)
-    ctx._track("a")
+    ctx.track("a")
     state.start()
     ctx.finish()
     ctx.finish()
-    with pytest.raises(ProductEventError, match=r"events\.sign"):
-        ctx._track("b")
+    ctx.track("B", {"Bad": 1})
+    ctx.track("b")
+    assert client.flush(5)
+    assert platform.tracked == []
 
 
 @pytest.mark.parametrize("case", VECTORS["numberSerialization"])
@@ -388,15 +343,19 @@ def test_shared_number_serialization(case: Any) -> None:
     assert dumps(value).decode("ascii") == case["expected"]
 
 
-def test_generated_analytics_number_bodies(platform: Any, client: Any, clock: Any) -> None:
+def test_generated_analytics_number_bodies(platform: Any, clock: Any) -> None:
+    recorder = Recorder(platform)
+    client = platform.client(http_client=recorder, _now=clock, _sleep=lambda _seconds: None)
     ctx, state = verified(platform, client, clock)
     properties = {"integral": 1.0, "tiny": 1e-7, "large": 123456789012345680000}
-    ctx._track("a", properties, dedupe_key="number", at=0)
+    # The reporter's own track: the builder's keeps properties in name order.
+    ctx._reporter.track("a", properties, dedupe_key="number", at=0)
     ctx._cost("inference", quantities={"tokens": 100.0}, dedupe_key="number", at=0)
     ctx.report(Usage(meter="calls", values={"calls": 1}))
-    header = state.start()["x-fs-metering"]
-    assert '"properties":{"integral":1,"tiny":1e-7,"large":123456789012345680000}' in header
-    assert '"quantities":{"tokens":100}' in header
+    assert client.flush(5)
+    (sent,) = recorder.sent
+    assert b'"properties":{"integral":1,"tiny":1e-7,"large":123456789012345680000}' in sent.body
+    assert '"quantities":{"tokens":100}' in state.start()["x-fs-metering"]
     batch = events.sign(
         [
             {
