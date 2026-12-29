@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-29
+
+### Changed
+
+- The `fastapi` extra allows `opentelemetry-api` 1.46, except 1.46.0, on which
+  FastAPI releases before 0.165.2 fail every request. With FastAPI older than
+  0.165.2 it prints a deprecation warning, so a test suite that turns warnings
+  into errors needs a newer FastAPI or `opentelemetry-api<1.46`.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added

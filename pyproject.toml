@@ -35,12 +35,14 @@ classifiers = [
 dependencies = ["cryptography>=42"]
 
 [project.optional-dependencies]
-# FastAPI imports opentelemetry._logs and uses its positional get_logger API.
-# OTel 1.46 deprecates that import and breaks that call; keep the supported
-# API until FastAPI migrates: https://github.com/fastapi/fastapi/discussions/16870.
+# FastAPI before 0.165.2 imports opentelemetry._logs, which OTel 1.46 only
+# deprecates. OTel 1.46.0 alone rejects the call FastAPI makes to it; 1.46.1
+# accepts it again. The upper bound stays so that its removal cannot break
+# requests:
+# https://github.com/fastapi/fastapi/discussions/16870.
 # FastAPI 0.137.0 and 0.137.1 hide the routes of an included router and have no
 # public function that lists them.
-fastapi = ["fastapi>=0.115,!=0.137.0,!=0.137.1", "opentelemetry-api>=1.44,<1.46"]
+fastapi = ["fastapi>=0.115,!=0.137.0,!=0.137.1", "opentelemetry-api>=1.44,!=1.46.0,<1.47"]
 starlette = ["starlette>=0.40"]
 flask = ["flask>=3.0"]
 # 5.2 is the oldest Django release still supported.
@@ -62,13 +64,13 @@ dev = [
   "django>=5.2",
   "djangorestframework>=3.16",
   "fastapi>=0.115",
-  "opentelemetry-api>=1.44,<1.46",
+  "opentelemetry-api>=1.44,!=1.46.0,<1.47",
   "flask>=3.0",
   "httpx2>=2",
-  "mypy==2.4.1",
+  "mypy==2.5.0",
   "pyright==1.1.414",
   "pytest>=8",
-  "ruff==0.17.6",
+  "ruff==0.17.8",
   "hypercorn>=0.17",
   "litestar>=2.13",
   "quart>=0.20",
